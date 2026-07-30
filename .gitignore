@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.numba_cache/
+# generated artefacts
+monte_carlo_logs.csv
+*.npy
+ab_*.png
+landing_success_heatmap.png
+landing_failure_analysis.png

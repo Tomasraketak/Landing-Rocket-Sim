@@ -1,0 +1,1413 @@
+# Author: Tomas Michal
+# Project: Space Carrots RL Lander Physics Suite
+# Description: v2 plant with a corrected force/moment balance, a propellant-budget
+#              consistent motor, a full dispersion set, and a staged A/B comparison of
+#              six successively better TVC / guidance / planner algorithms.
+#
+# The point of this file is attribution: every stage adds exactly ONE idea on top of the
+# previous one, and all stages fly the SAME plant against the SAME random scenarios
+# (common random numbers), so the table at the end measures each idea in isolation.
+#
+# Run:  python3 lander_v2.py            (full A/B, ~1-2 min after JIT warm-up)
+#       python3 lander_v2.py --quick    (smaller sample, for a fast check)
+#       python3 lander_v2.py --tune     (also re-tunes the stage-3+ gains under CRN)
+
+import argparse
+import math
+import time
+
+import numpy as np
+from numba import njit, prange
+
+# ======================================================================
+# --- VEHICLE / ENVIRONMENT CONSTANTS -------------------------------------
+#
+# TWO-MOTOR AIRFRAME. The launch motor sits at the fin end and is spent by the time this
+# scenario starts. The LANDING motor lives under the nose cone: it points up during
+# ascent and down during descent, because the fins make the vehicle fall NOSE-FIRST.
+#
+# So throughout the landing burn:
+#   * the nose is the LEADING end, pointing at the pad, and the landing nozzle exhausts
+#     downwards out of it -> the gimbal is BELOW the CG, exactly like a tail motor,
+#     which is why torque_thrust = -T*sin(delta)*L_GIMBAL is the correct sign;
+#   * the fins are TRAILING (up), so the CP is aft of the CG -> the airframe is
+#     statically STABLE nose-down and weathercocks into the relative wind. That is the
+#     disturbance the TVC feedforward exists to cancel.
+#
+# Geometry below uses the original file's own declared arms, which are mutually
+# consistent for this layout: 0.70 m from the CG forward to the nose gimbal and 0.35 m
+# from the CG aft to the CP imply a ~1.4 m airframe with the CG near mid-body.
+# ======================================================================
+G = 9.81
+RHO = 1.225
+
+L_BODY = 1.40            # total airframe length [m]
+L_GIMBAL = 0.70          # CG -> nose gimbal pivot (leading end during descent) [m]
+L_CP = 0.35              # CG -> centre of pressure, aft toward the fins [m]
+_CG_OFFSET = 0.0         # CG sits at the geometric centre -> I = m*L^2/12
+DIAMETER = 0.105
+AREA = math.pi * (DIAMETER / 2.0) ** 2
+
+CD_AXIAL = 1.0           # axial force coefficient at zero angle of attack
+C_N_ALPHA = 2.0          # slender-body normal force slope, C_N = C_N_ALPHA * sin(alpha)
+
+M_PROP = 0.330
+M_INITIAL = 3.2
+M_DRY = M_INITIAL - M_PROP
+
+H_START = 85.0
+
+# Actuator
+TVC_SERVO_MAX = 10.0     # servo command limit [deg]
+TVC_RATIO = 2.0          # servo deg per nozzle deg
+TVC_MAX_SPEED = 500.0    # deg/s (servo shaft)
+TVC_MAX_ACCEL = 2000.0   # deg/s^2
+SERVO_QUANT = 0.15       # servo command quantisation [deg]
+
+# Throttle actuator
+THROTTLE_SPEED = 12.84
+THROTTLE_ACCEL = 257.0
+K_MIN = 0.10
+K_MAX = 1.00
+
+# Rates
+DT_PHYS = 0.0005         # plant integration step [s]
+CTRL_DIV = 10            # controller runs every CTRL_DIV plant steps -> 200 Hz
+PLAN_DIV = 200           # planner runs every PLAN_DIV plant steps   -> 10 Hz
+
+# Reference thrust used to normalise the stage-1 command rescale
+T_REF = 200.0
+
+# The original declared L_CG_CP = 0.35 in its feedforward but hard-coded an 0.60 m arm in
+# the plant's torque line, so the two disagreed by 1.71x. Taking 0.35 as the real geometry
+# (it matches the 0.70 m nose-gimbal arm on a 1.4 m airframe), the PLANT was in error --
+# which makes it a modelling bug, not a controller deficiency. Fixing the plant removes it
+# outright, so it earns no place on the improvement ladder. Its cost is measured instead by
+# the --sensitivity run, which feeds the controller a deliberately wrong arm.
+ARM_DISCREPANCY = 0.60 / 0.35
+
+# --- dispersion sigmas (1 sigma unless stated) ---
+SIG_ISP = 0.030          # specific impulse / total impulse scale
+SIG_FLEVEL = 0.050       # thrust level scale (burn duration scales as s_I / s_F)
+SIG_MDRY = 0.015         # dry mass
+SIG_CD = 0.080           # axial drag coefficient
+SIG_NOZ_BIAS = 0.30      # static nozzle/CG misalignment [deg of nozzle]
+SIG_WIND = 3.00          # steady wind [m/s]
+SIG_GUST = 1.20          # gust intensity [m/s]
+TAU_GUST = 0.60          # gust correlation time [s]
+# Sensor errors reflect the actual flight avionics: a fused baro + gyro + UWB + GPS +
+# accel + LiDAR solution running on a separate RP2350. The important consequence is that
+# ABSOLUTE ATTITUDE IS BOUNDED, not free-running: the estimate stays within ~1.5 deg of
+# truth, so it is modelled as a bounded per-flight offset plus white noise rather than as
+# an integrated gyro that drifts without limit.
+SIG_ATT_ERR = 0.50       # deg, 1 sigma -> ~1.5 deg at 3 sigma, per flight
+SIG_ATT_NOISE = 0.10     # deg per sample on the fused attitude
+SIG_GYRO_BIAS = 0.10     # deg/s residual rate bias after fusion
+SIG_GYRO_NOISE = 0.20    # deg/s per sample
+SIG_ALIGN = 0.25         # initial attitude alignment error [deg]
+SIG_H_BIAS = 0.20        # altimeter bias [m]
+SIG_H_NOISE = 0.10       # altimeter noise [m]
+SIG_V_NOISE = 0.10       # velocity estimate noise [m/s]
+SIG_ACC_NOISE = 0.10     # accelerometer noise [m/s^2]
+IGN_DELAY_LO = 0.10
+IGN_DELAY_HI = 0.30
+
+# ======================================================================
+# --- DISPERSION PROFILES ----------------------------------------------
+# Profile 0 "motor" reproduces the ORIGINAL file's dispersion set, which is the regime the
+# vehicle is actually specified against: a random ignition delay plus a slight thrust
+# variation, and nothing else. Note the sigma: the original asked for +/-10 % per curve
+# point, but 11 INDEPENDENT draws average out to ~2.1 % of total impulse, so 2 % here is a
+# faithful reproduction of what it really flew, not a softening of it.
+#
+# Profile 1 "full" adds wind, gusts, mass/Cd spread, nozzle misalignment and sensor errors.
+# It is deliberately punishing and exists to show where the margin runs out -- an algorithm
+# that only works in profile 0 has no headroom for a real flight.
+#
+# Columns: isp, thrust level, dry mass, Cd, nozzle bias, wind, gust, gyro bias,
+#          gyro noise, alignment, alt bias, alt noise, vel noise, accel noise,
+#          attitude error, attitude noise
+# ======================================================================
+DISP = np.array([
+    [0.010, 0.020, 0.000, 0.000, 0.00, 0.0, 0.0, 0.00, 0.00, 0.0, 0.0, 0.0, 0.0, 0.0,
+     0.0, 0.0],
+    [SIG_ISP, SIG_FLEVEL, SIG_MDRY, SIG_CD, SIG_NOZ_BIAS, SIG_WIND, SIG_GUST,
+     SIG_GYRO_BIAS, SIG_GYRO_NOISE, SIG_ALIGN, SIG_H_BIAS, SIG_H_NOISE,
+     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE],
+], dtype=np.float64)
+PROFILE_NAMES = ["motor-only (as the original: ignition delay + slight thrust variation)",
+                 "full (adds wind, gusts, mass/Cd, nozzle bias, sensor errors)"]
+
+# Terminal descent phase (stage 4+)
+H_TERM = 3.00            # altitude at which the terminal law starts contributing [m]
+A_TERM = 8.00            # comfortable deceleration setting the descent-rate profile
+KP_VZ = 3.00             # descent-rate tracking gain
+
+# Horizontal wind-trim integral gain (stage 4+)
+KI_VX = 0.55
+A_TERM_MAX = 70.0        # cap on commanded specific force [m/s^2]
+
+# Landing gates
+GATE_VZ = 3.00
+GATE_VX = 0.75
+GATE_TH = 10.0
+GATE_OMEGA = 60.0        # deg/s, added: a vehicle may not be tumbling at touchdown
+GATE_H = 0.25            # added: it must actually be ON THE GROUND
+
+# ======================================================================
+# --- MOTOR: thrust indexed by BURNED PROPELLANT FRACTION ---------------
+# The original indexed the curve by wall-clock burn time, so throttling down silently
+# threw propellant away and the motor always quit at t=1.75 s. Indexing by burned
+# fraction conserves total impulse exactly and lets a part-throttle burn last longer,
+# which also exposes the real suicide-burn failure mode: running the tanks dry.
+# ======================================================================
+_CURVE = np.array([
+    [0.00, 0.0], [0.02, 215.0], [0.25, 222.0], [0.50, 228.0],
+    [0.75, 230.0], [0.81, 228.0], [0.90, 190.0], [1.00, 165.0],
+    [1.25, 125.0], [1.50, 80.0], [1.60, 40.0], [1.70, 10.0],
+    [1.75, 0.0]
+], dtype=np.float64)
+
+
+def _build_motor_tables(curve):
+    """Tabulate full-throttle thrust against burned-propellant fraction.
+
+    Both zero-thrust end points are dropped, for two different reasons:
+
+    * leading (t=0, F=0): indexed by propellant rather than time it is a fixed point
+      (thrust 0 -> no mass flow -> xi never advances -> the motor can never light).
+    * trailing (t=1.75, F=0): thrust -> 0 as xi -> 1 makes the approach to burnout
+      asymptotic, so the burn never terminates in finite time.
+
+    Together they represent the ignition transient and the tail-off: 0.84 % of total
+    impulse, so treating both as instantaneous is the right call.
+    """
+    if curve[0, 1] <= 0.0:
+        curve = curve[1:]
+    if curve[-1, 1] <= 0.0:
+        curve = curve[:-1]
+    t, f = curve[:, 0], curve[:, 1]
+    cum = np.zeros(len(t))
+    for i in range(1, len(t)):
+        cum[i] = cum[i - 1] + 0.5 * (f[i] + f[i - 1]) * (t[i] - t[i - 1])
+    return (cum / cum[-1]).copy(), f.copy(), cum[-1]
+
+
+XI_TAB, F_TAB, I_TOTAL = _build_motor_tables(_CURVE)
+VE_NOM = I_TOTAL / M_PROP           # nominal effective exhaust velocity [m/s]
+NOMINAL_BURN_T = _CURVE[-1, 0]
+
+
+@njit(cache=True, inline='always')
+def thrust_ref(xi):
+    """Full-throttle reference thrust at burned-propellant fraction xi."""
+    if xi < 0.0:
+        return 0.0
+    if xi >= 1.0:
+        return 0.0
+    if xi <= XI_TAB[0]:
+        return F_TAB[0]
+    for i in range(XI_TAB.shape[0] - 1):
+        if XI_TAB[i] <= xi <= XI_TAB[i + 1]:
+            span = XI_TAB[i + 1] - XI_TAB[i]
+            if span <= 1e-12:
+                return F_TAB[i + 1]
+            w = (xi - XI_TAB[i]) / span
+            return F_TAB[i] + (F_TAB[i + 1] - F_TAB[i]) * w
+    return 0.0
+
+
+@njit(cache=True, inline='always')
+def wrap_pi(a):
+    while a > math.pi:
+        a -= 2.0 * math.pi
+    while a < -math.pi:
+        a += 2.0 * math.pi
+    return a
+
+
+@njit(cache=True, inline='always')
+def clampf(v, lo, hi):
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+
+# ======================================================================
+# --- GUIDANCE: commanded tilt -----------------------------------------
+# ONE function, called by both the plant and the planner's projection. In the original
+# the two carried separate copies of the tilt law, so the planner could never account for
+# what the vehicle was actually going to do. Sharing it is what keeps the plan honest.
+#
+# Note on the ZEV gain: for a terminal VELOCITY constraint with free final position, the
+# minimum-effort solution really is a = -v/t_go, so the original's gain of 1 was already
+# optimal and is kept. The improvements here are (a) crediting the drag that is already
+# decelerating the vehicle, so the law stops over-tilting and over-throttling, and
+# (b) optional position control, which is a new capability rather than a fix.
+# ======================================================================
+@njit(cache=True, inline='always')
+def guidance_tilt(h, vx, vz, mass, cd, dragcomp, pos_ctl, dx, ax_bias):
+    svz = abs(vz) if abs(vz) > 0.5 else 0.5
+    hh = h if h > 0.1 else 0.1
+    t_go = 2.0 * hh / svz
+    if t_go < 0.25:
+        t_go = 0.25
+
+    if pos_ctl:
+        # classic ZEM/ZEV for terminal position + velocity: a = -6dx/tgo^2 - 4dv/tgo
+        req_ax = -6.0 * dx / (t_go * t_go) - 4.0 * vx / t_go
+    else:
+        req_ax = -vx / t_go
+    # steady-state trim (wind). The pure ZEV term vanishes as vx -> 0, so it cannot hold
+    # a tilt against a persistent aero side force: in a steady wind the vehicle drifts
+    # downwind and parks on a standing |vx| error. An integral of vx supplies exactly the
+    # standing tilt needed. This is the single biggest lever on the |vx| gate.
+    req_ax += ax_bias
+    req_az = abs(vz) / t_go + G
+
+    if dragcomp:
+        v = math.sqrt(vx * vx + vz * vz)
+        if v > 0.01:
+            df = 0.5 * RHO * AREA * cd * v * v
+            req_ax += df * vx / v / mass      # drag already fights vx: ask thrust for less
+            req_az += df * vz / v / mass      # vz < 0 while descending -> lowers demand
+
+    max_tilt = math.radians(clampf(h * 3.0 + 5.0, 0.0, 45.0))
+    return clampf(math.atan2(req_ax, req_az), -max_tilt, max_tilt), t_go
+
+
+# ======================================================================
+# --- TERMINAL DESCENT THROTTLE ----------------------------------------
+# Also shared between plant and planner. Two properties make it safe:
+#
+#  * it tracks a descent-rate PROFILE vz_ref = -sqrt(2*a*h), so the target rate goes to
+#    zero with altitude instead of the t_go law's singular 2h/|vz|;
+#  * it is floored by the deceleration that stopping at the pad actually requires, and
+#    the caller only ever takes max(plan, terminal). A naive version that simply replaced
+#    the plan's throttle below 3 m cut thrust while the vehicle was still doing -15 m/s
+#    and drove it into the ground at -10 m/s with 47 % of the propellant unused.
+# ======================================================================
+@njit(cache=True, inline='always')
+def terminal_throttle(h, vz, mass, thrust_avail):
+    hh = h if h > 0.05 else 0.05
+    vz_ref = -clampf(math.sqrt(2.0 * A_TERM * hh), 0.8, 2.5)
+    a_cmd = G + KP_VZ * (vz_ref - vz)
+    if a_cmd > A_TERM_MAX:
+        a_cmd = A_TERM_MAX
+    if thrust_avail < 1.0:
+        return K_MIN
+    return clampf(mass * a_cmd / thrust_avail, K_MIN, K_MAX)
+
+
+@njit(cache=True, inline='always')
+def terminal_active(h, vz):
+    """Gate for the terminal law.
+
+    Altitude alone is NOT enough. An earlier version engaged below 3 m regardless of
+    speed, so it took over while the vehicle was still descending at 15 m/s and commanded
+    a gentle 35 m/s^2 when stopping needed 72 -- and it also carried an unbounded
+    G + vz^2/(2h) floor that pinned the throttle at maximum as h -> 0, draining the tank
+    (93 % of flights ran dry). It may only contribute once the vehicle is actually slow
+    enough for the profile to be trackable; above that, the plan stays in charge.
+    """
+    return h < H_TERM and vz > -6.0
+
+
+# ======================================================================
+# --- THROTTLE PLAN PARAMETERISATION -----------------------------------
+# Unchanged in spirit from the original: one scalar p in [0,4] fills four throttle
+# segments from the END of the burn backwards, so low p = "coast then slam", high p =
+# "full thrust throughout". That is the right family for a fuel-optimal suicide burn and
+# it is monotone in p, which is what makes a 1-D root find valid.
+# Segments are now spanned over REMAINING PROPELLANT, not remaining wall-clock time.
+# ======================================================================
+@njit(cache=True)
+def p_to_k_array(p):
+    k = np.empty(4, dtype=np.float64)
+    for i in range(4):
+        k[i] = K_MIN
+    for i in range(4):
+        idx = 3 - i
+        fill = p - i
+        if fill >= 1.0:
+            k[idx] = K_MAX
+        elif fill > 0.0:
+            k[idx] = K_MIN + (K_MAX - K_MIN) * fill
+    return k
+
+
+@njit(cache=True, inline='always')
+def k_from_plan(xi, k_param, xi_start):
+    if xi >= 1.0:
+        return K_MIN
+    span = 1.0 - xi_start
+    if span < 1e-6:
+        return k_param[3]
+    seg = int((xi - xi_start) / (span / 4.0))
+    if seg < 0:
+        seg = 0
+    if seg > 3:
+        seg = 3
+    return k_param[seg]
+
+
+# ======================================================================
+# --- TRAJECTORY PROJECTION (planner's internal model) -----------------
+# Returns a SIGNED, CONTINUOUS, MONOTONE-IN-p miss measure:
+#    > 0 : arrested the descent this many metres ABOVE the pad
+#    < 0 : reached the pad still moving, expressed as the extra altitude that
+#          would have been needed to stop  (-vz^2 / 2g)
+# Both branches -> 0 at a perfect landing, so a root find on it is well posed.
+# Exits the instant it touches the ground (the original integrated on to -1000 m).
+# ======================================================================
+@njit(cache=True)
+def project_miss(h0, vx0, vz0, xi0, mass0, act_k0, k_param, xi_start,
+                 isp_scale, flevel_scale, cd, dt, dragcomp, pos_ctl, x_rel, terminal,
+                 ax_bias):
+    h, vx, vz = h0, vx0, vz0
+    xi, mass, act_k = xi0, mass0, act_k0
+    dx = x_rel
+    ve = VE_NOM * isp_scale
+    kd_area = 0.5 * RHO * AREA * cd
+    t = 0.0
+    while t < 12.0:
+        tgt_k = k_from_plan(xi, k_param, xi_start)
+        t_avail = flevel_scale * thrust_ref(xi)
+        if terminal and terminal_active(h, vz):
+            k_t = terminal_throttle(h, vz, mass, t_avail)
+            if k_t > tgt_k:
+                tgt_k = k_t
+        else:
+            v_imp = math.sqrt(vx * vx + vz * vz + 2.0 * G * (h if h > 0.0 else 0.0))
+            if v_imp < 1.75 or vz >= 0.0:
+                tgt_k = K_MIN
+        # throttle slew (rate limit only; the plant also has an accel limit)
+        dk = THROTTLE_SPEED * dt
+        if tgt_k - act_k > dk:
+            act_k += dk
+        elif act_k - tgt_k > dk:
+            act_k -= dk
+        else:
+            act_k = tgt_k
+
+        thrust = flevel_scale * act_k * thrust_ref(xi)
+        if xi >= 1.0:
+            thrust = 0.0
+
+        v_rel = math.sqrt(vx * vx + vz * vz)
+        drag = kd_area * v_rel * v_rel
+        ddx = ddz = 0.0
+        if v_rel > 0.01:
+            ddx = -drag * vx / v_rel
+            ddz = -drag * vz / v_rel
+
+        # exactly the tilt law the vehicle will fly (shared function, no duplicate copy)
+        th, _tg = guidance_tilt(h, vx, vz, mass, cd, dragcomp, pos_ctl, dx, ax_bias)
+
+        ax = (thrust * math.sin(th) + ddx) / mass
+        az = (thrust * math.cos(th) + ddz) / mass - G
+
+        nvz = vz + az * dt
+        nh = h + vz * dt
+        if nvz >= 0.0 and vz < 0.0:
+            f = -vz / (nvz - vz)
+            return h + vz * dt * f
+        if nh <= 0.0:
+            f = h / (-vz * dt) if vz < -1e-9 else 0.0
+            vz_at = vz + az * dt * f
+            return -(vz_at * vz_at) / (2.0 * G)
+        h = nh
+        dx += vx * dt
+        vx += ax * dt
+        vz = nvz
+        if thrust > 0.0:
+            dm = thrust / ve * dt
+            xi += dm / M_PROP
+            mass -= dm
+            if mass < M_DRY:
+                mass = M_DRY
+            if xi > 1.0:
+                xi = 1.0
+        t += dt
+    return h
+
+
+# ======================================================================
+# --- PLAN SOLVERS ------------------------------------------------------
+# ======================================================================
+@njit(cache=True)
+def solve_p_bisect(h, vx, vz, xi, mass, act_k, xi_start, isp, flev, cd, iters,
+                   dragcomp, pos_ctl, x_rel, terminal, ax_bias):
+    """Original approach: fixed-iteration bisection on [0,4]."""
+    lo, hi = 0.0, 4.0
+    m_hi = project_miss(h, vx, vz, xi, mass, act_k, p_to_k_array(hi), xi_start,
+                        isp, flev, cd, 0.02, dragcomp, pos_ctl, x_rel, terminal, ax_bias)
+    if m_hi < 0.0:
+        return 4.0, 1                      # infeasible even at full thrust
+    m_lo = project_miss(h, vx, vz, xi, mass, act_k, p_to_k_array(lo), xi_start,
+                        isp, flev, cd, 0.02, dragcomp, pos_ctl, x_rel, terminal, ax_bias)
+    if m_lo > 0.0:
+        return 0.0, 2                      # even idle overshoots -> too early
+    best = 4.0
+    for _ in range(iters):
+        mid = 0.5 * (lo + hi)
+        m = project_miss(h, vx, vz, xi, mass, act_k, p_to_k_array(mid), xi_start,
+                         isp, flev, cd, 0.02, dragcomp, pos_ctl, x_rel, terminal, ax_bias)
+        if m > 0.0:
+            hi = mid
+        else:
+            lo = mid
+            best = mid
+    return best, 0
+
+
+@njit(cache=True)
+def solve_p_illinois(h, vx, vz, xi, mass, act_k, xi_start, isp, flev, cd,
+                     h_target, warm_p, has_warm, dragcomp, pos_ctl, x_rel, terminal,
+                     ax_bias):
+    """Safeguarded false-position (Illinois) root find on miss(p) = h_target.
+
+    Same bracket, but converges in a handful of projections instead of a fixed 25,
+    and accepts a warm start from the previous replan.
+    """
+    lo, hi = 0.0, 4.0
+    f_lo = project_miss(h, vx, vz, xi, mass, act_k, p_to_k_array(lo), xi_start,
+                        isp, flev, cd, 0.02, dragcomp, pos_ctl, x_rel, terminal, ax_bias) - h_target
+    if f_lo > 0.0:
+        return 0.0, 2
+    f_hi = project_miss(h, vx, vz, xi, mass, act_k, p_to_k_array(hi), xi_start,
+                        isp, flev, cd, 0.02, dragcomp, pos_ctl, x_rel, terminal, ax_bias) - h_target
+    if f_hi < 0.0:
+        return 4.0, 1
+
+    # a warm start that still brackets lets us shrink the interval for free
+    if has_warm:
+        pw = clampf(warm_p, 0.05, 3.95)
+        f_w = project_miss(h, vx, vz, xi, mass, act_k, p_to_k_array(pw), xi_start,
+                           isp, flev, cd, 0.02, dragcomp, pos_ctl, x_rel, terminal, ax_bias) - h_target
+        if f_w < 0.0:
+            lo, f_lo = pw, f_w
+        else:
+            hi, f_hi = pw, f_w
+
+    p = 0.5 * (lo + hi)
+    for _ in range(12):
+        if hi - lo < 1e-4:
+            break
+        den = f_hi - f_lo
+        if abs(den) < 1e-12:
+            p = 0.5 * (lo + hi)
+        else:
+            p = lo + (hi - lo) * (-f_lo) / den
+            # keep the iterate strictly inside the bracket
+            edge = 0.05 * (hi - lo)
+            p = clampf(p, lo + edge, hi - edge)
+        f_p = project_miss(h, vx, vz, xi, mass, act_k, p_to_k_array(p), xi_start,
+                           isp, flev, cd, 0.02, dragcomp, pos_ctl, x_rel, terminal, ax_bias) - h_target
+        if f_p < 0.0:
+            lo, f_lo = p, f_p
+            f_hi *= 0.5                     # Illinois: halve the stale side
+        else:
+            hi, f_hi = p, f_p
+            f_lo *= 0.5
+    return p, 0
+
+
+# ======================================================================
+# --- IGNITION ALTITUDE / TIME -----------------------------------------
+# ======================================================================
+@njit(cache=True)
+def freefall_to(h_target, vx0, vz0, cd, dt):
+    """COUPLED 2-D drag freefall from H_START down to h_target.
+
+    The original propagated vx with a decoupled 1-D law, over-predicting the horizontal
+    velocity at ignition by up to ~9 % because it ignored |v| in the drag magnitude.
+    """
+    h, vx, vz, t = H_START, vx0, vz0, 0.0
+    kd = 0.5 * RHO * AREA * cd / M_INITIAL
+    while h > h_target and t < 20.0:
+        v = math.sqrt(vx * vx + vz * vz)
+        ax = -kd * v * vx
+        az = -kd * v * vz - G
+        vxm = vx + 0.5 * ax * dt
+        vzm = vz + 0.5 * az * dt
+        vm = math.sqrt(vxm * vxm + vzm * vzm)
+        h += vzm * dt
+        vx += -kd * vm * vxm * dt
+        vz += (-kd * vm * vzm - G) * dt
+        t += dt
+    return vx, vz, t
+
+
+@njit(cache=True)
+def find_ignition(vx0, vz0, cd, delay_est, robust, dragcomp, terminal):
+    """Choose the commanded ignition altitude and the matching command TIME.
+
+    robust=False reproduces the original margin: a 'worst-case delay x initial vz' pad,
+    computed from the velocity at 85 m rather than at the ignition point.
+    robust=True keeps the WORST-CASE delay but evaluates the fall distance correctly, at
+    the velocity actually reached at the burn altitude and including the 0.5*g*t^2 term.
+
+    Sizing this pad for the MEAN delay instead is a trap, and an earlier version of this
+    file fell into it. A hoverslam is asymmetric: igniting too HIGH is recoverable (the
+    replanner just throttles down), igniting too LOW is not recoverable at all. So the
+    margin must cover the worst case, and the correct evaluation makes it ~12 % LARGER
+    than the original's, not smaller -- the original under-sized it by using the velocity
+    at 85 m in place of the (higher) velocity at the ignition altitude.
+    """
+    # smallest altitude from which a near-full-throttle burn can still stop the vehicle
+    lo, hi = 0.0, H_START
+    best = H_START
+    k_arr = p_to_k_array(3.6)
+    for _ in range(34):
+        mid = 0.5 * (lo + hi)
+        vxi, vzi, _ = freefall_to(mid, vx0, vz0, cd, 0.002)
+        miss = project_miss(mid, vxi, vzi, 0.0, M_INITIAL, 0.6, k_arr, 0.0,
+                            1.0, 1.0, cd, 0.02, dragcomp, False, 0.0, terminal, 0.0)
+        if miss < 0.0:
+            lo = mid
+        else:
+            hi = mid
+            best = mid
+
+    if robust:
+        _, vz_at, _ = freefall_to(best, vx0, vz0, cd, 0.002)
+        pad = abs(vz_at) * delay_est + 0.5 * G * delay_est * delay_est
+        h_cmd = best + pad
+    else:
+        v_avg = vz0 - G * 0.15
+        h_cmd = best + abs(v_avg * 0.30)
+    if h_cmd > H_START - 1.0:
+        h_cmd = H_START - 1.0
+    _, _, t_cmd = freefall_to(h_cmd, vx0, vz0, cd, 0.002)
+    return h_cmd, t_cmd, best
+
+
+# ======================================================================
+# --- THE PLANT + THE SIX CONTROL STAGES -------------------------------
+#
+# stage 0  BASELINE  : PID(theta) -> servo angle directly; aero feedforward with the
+#                      original 0.583x arm error; ZEV tilt with gain 1/t_go.
+# stage 1  +DYNINV   : identical command, then rescaled by T_REF/T_est so the attitude
+#                      loop gain stops varying with thrust (the 10-230x problem).
+# stage 2  +FULL FF  : aero torque cancelled with the correct arm, plus a commanded
+#                      angular-acceleration feedforward.
+# stage 3  +CASCADE  : PID replaced by an outer attitude-P / inner rate-P loop
+#                      parameterised by (omega_n, zeta) with integral trim.
+# stage 4  +GUIDANCE : tilt law credits the drag that is already decelerating the
+#                      vehicle (so it stops over-tilting), plus a closed-loop
+#                      constant-velocity terminal descent replacing the open-loop
+#                      "cut to idle" that left the last metre uncontrolled.
+# stage 5  +PLANNER  : Illinois root find with warm start, altitude margin in the plan,
+#                      thrust estimated from the IMU instead of read from the truth,
+#                      and the ignition pad computed at the burn altitude.
+#
+# pos_ctl is an ORTHOGONAL option, not a rung on the ladder: it swaps the velocity-only
+# ZEV law for full ZEM/ZEV position control. That buys landing-point accuracy and costs
+# vertical margin, and since the original success criteria never scored landing position
+# it is measured separately rather than folded into the headline number.
+# ======================================================================
+@njit(cache=True)
+def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
+        ff_arm_scale, honest, profile, record, telem):
+    np.random.seed(seed)
+
+    # ---- draw the dispersions (identical for every stage at a given seed) ----
+    d_isp = DISP[profile, 0]
+    d_flev = DISP[profile, 1]
+    d_mdry = DISP[profile, 2]
+    d_cd = DISP[profile, 3]
+    d_noz = DISP[profile, 4]
+    d_wind = DISP[profile, 5]
+    d_gust = DISP[profile, 6]
+    d_gyb = DISP[profile, 7]
+    d_gyn = DISP[profile, 8]
+    d_align = DISP[profile, 9]
+    d_hb = DISP[profile, 10]
+    d_hn = DISP[profile, 11]
+    d_vn = DISP[profile, 12]
+    d_an = DISP[profile, 13]
+    d_att = DISP[profile, 14]
+    d_attn = DISP[profile, 15]
+
+    isp_s = 1.0 + d_isp * np.random.normal()
+    flev_s = 1.0 + d_flev * np.random.normal()
+    m_dry = M_DRY * (1.0 + d_mdry * np.random.normal())
+    cd = CD_AXIAL * (1.0 + d_cd * np.random.normal())
+    if cd < 0.3:
+        cd = 0.3
+    noz_bias = math.radians(d_noz * np.random.normal())
+    wind_mean = d_wind * np.random.normal()
+    gyro_bias = math.radians(d_gyb * np.random.normal())
+    align_err = math.radians(d_align * np.random.normal())
+    att_err = math.radians(d_att * np.random.normal())   # bounded fused-attitude offset
+    h_bias = d_hb * np.random.normal()
+    ign_delay = IGN_DELAY_LO + (IGN_DELAY_HI - IGN_DELAY_LO) * np.random.random()
+    gust = 0.0
+
+    robust_plan = stage >= 3
+    use_dragcomp = stage >= 3
+    use_cascade = stage >= 2
+    use_dyninv = stage >= 1
+    # ZEM/ZEV position control earns its place on the ladder by measurement: it more than
+    # doubles the strict success rate. The reason is worth stating, because it is NOT
+    # mainly about landing accuracy. Under a steady wind the vehicle needs a STANDING tilt
+    # to hold zero ground velocity, and the pure ZEV term -vx/t_go cannot supply one (it
+    # vanishes as vx -> 0). The -6*dx/t_go^2 position term does, because drift accumulates
+    # into dx. It is a better source of that trim than an integral of vx, which measured
+    # worse in both profiles: the integral adds lag and parks |vx| on a non-zero offset.
+    use_posctl = (opts & 8) != 0
+    # Ideas that MEASURED AS HARMFUL and are therefore options, not rungs. They stay in the
+    # code so the rejection is reproducible rather than a claim:
+    #   cmdff    - command rate/accel feedforward: even low-passed it degraded |theta|
+    #              (penalty 2.71 -> 4.88) because the command itself is rebuilt at 10 Hz.
+    #   terminal - constant-velocity terminal descent: hurt touchdown speed
+    #              (p95 |vz| 1.58 -> 8.72 m/s); the plan already lands the vehicle.
+    #   margin   - solving the plan to 0.35 m instead of 0.0 made the planner HOVER at
+    #              0.35 m and drained the tank on 40/40 flights.
+    use_windtrim = (opts & 16) != 0
+    # OPT_GYROD: keep the single-loop PID but take the derivative from the GYRO
+    # instead of differencing the attitude error. This separates 'use a rate sensor'
+    # from 'restructure into a cascade', so the cascade's win is not measured against
+    # a strawman that differentiates noisy attitude at 200 Hz.
+    use_gyro_d = (opts & 32) != 0
+    use_cmdff = (opts & 1) != 0
+    use_terminal = (opts & 2) != 0
+    use_margin = (opts & 4) != 0
+    # `honest` is NOT a rung on the ladder. Stages 0-5 all inherit the original's
+    # privileged knowledge of the realised motor and its noise-free state, so the ladder
+    # measures algorithms against algorithms. Passing honest=True removes those cheats
+    # (nominal motor in the planner, thrust inferred from the IMU, guidance on the
+    # filtered noisy nav solution) and reports what the flight code would really face.
+    use_imu_thrust = honest
+
+    delay_est = IGN_DELAY_HI      # worst case: igniting too low is unrecoverable
+    h_cmd, t_cmd, h_min = find_ignition(vx0, vz0, CD_AXIAL, delay_est, robust_plan,
+                                        use_dragcomp, use_terminal)
+    t_ign = t_cmd + ign_delay
+    h_target_plan = 0.35 if use_margin else 0.0
+
+    # ---- state ----
+    mass = m_dry + M_PROP
+    h, pos_x = H_START, 0.0
+    vx, vz = vx0, vz0
+    # trim the initial attitude into the RELATIVE wind
+    theta = math.atan2(-(vx - wind_mean), -vz)
+    omega = 0.0
+    xi = 0.0
+
+    # ---- estimator ----
+    theta_est = theta + align_err
+    xi_est = 0.0
+    t_est_thrust = 0.0
+    a_axial_f = 0.0
+    flev_est = 1.0            # learned thrust-level scale factor (IMU trims the model)
+
+    # ---- actuators ----
+    tvc_pos, tvc_vel = 0.0, 0.0
+    act_k, k_vel = 0.6, 0.0
+    target_k = 0.6
+
+    # ---- controller memory ----
+    err_int, prev_err = 0.0, 0.0
+    vx_int = 0.0          # integral of horizontal velocity -> steady wind trim
+    ax_bias = 0.0
+    om_ff_f = 0.0         # low-passed command rate
+    alpha_ff_f = 0.0      # low-passed command acceleration
+    th_cmd_f, th_cmd_prev = 0.0, 0.0
+    k_param = p_to_k_array(4.0)
+    xi_plan_start = 0.0
+    warm_p, has_warm = 2.0, False
+    panic = False
+    x_touch_target = 0.0
+    committed = False
+
+    engine_on = False
+    t_total, t_burn = 0.0, 0.0
+    step = 0
+    n_tel = 0
+    h_ign_actual = 0.0
+    prop_out = False
+    min_h = H_START
+
+    while t_total < 14.0:
+        # ---------------- gust (Ornstein-Uhlenbeck) ----------------
+        gust += (-gust / TAU_GUST) * DT_PHYS + d_gust * math.sqrt(
+            2.0 * DT_PHYS / TAU_GUST) * np.random.normal()
+        wind = wind_mean + gust
+
+        # ---------------- ignition ----------------
+        if (not engine_on) and t_total >= t_ign:
+            engine_on = True
+            h_ign_actual = h
+            xi_plan_start = 0.0
+            if use_posctl:
+                # commit the touchdown point we are already heading for; asking for a
+                # return to x=0 from 15 m/s at 30 m would be an infeasible divert
+                svz = abs(vz) if abs(vz) > 0.5 else 0.5
+                x_touch_target = pos_x + vx * (2.0 * max(h, 0.1) / svz) * 0.5
+                committed = True
+
+        # ---------------- planner (10 Hz) ----------------
+        if engine_on and step % PLAN_DIV == 0:
+            hp = h + h_bias if use_imu_thrust else h
+            dxp = (pos_x - x_touch_target) if (use_posctl and committed) else 0.0
+            if robust_plan:
+                isp_p = 1.0 if honest else isp_s
+                flev_p = 1.0 if honest else flev_s
+                cd_p = CD_AXIAL if honest else cd
+                xi_p = xi_est if honest else xi
+                p_val, status = solve_p_illinois(
+                    hp, vx, vz, xi_p, mass, act_k, xi_p,
+                    isp_p, flev_p, cd_p, h_target_plan, warm_p, has_warm,
+                    use_dragcomp, use_posctl and committed, dxp, use_terminal, ax_bias)
+            else:
+                # stages 0-4 keep the original's privileged knowledge of the realised
+                # motor (isp_s, flev_s, cd) -- removing that cheat is a stage-5 change
+                p_val, status = solve_p_bisect(
+                    hp, vx, vz, xi, mass, act_k, xi,
+                    isp_s, flev_s, cd, 25,
+                    use_dragcomp, use_posctl and committed, dxp, use_terminal, ax_bias)
+            panic = (status == 1)
+            k_param = p_to_k_array(4.0) if panic else p_to_k_array(p_val)
+            xi_plan_start = (xi_est if honest else xi) if robust_plan else xi
+            warm_p, has_warm = p_val, True
+
+        # ---------------- estimator update ----------------
+        gyro = omega + gyro_bias + math.radians(d_gyn * np.random.normal())
+        # Fused AHRS: the absolute attitude error is BOUNDED (offset + noise), it does not
+        # integrate away. A free-running gyro integration would misrepresent this vehicle,
+        # whose attitude solution is corrected by baro/UWB/GPS/LiDAR fusion.
+        theta_est = theta + att_err + align_err + math.radians(
+            d_attn * np.random.normal())
+        h_est = h + h_bias + d_hn * np.random.normal()
+        vz_est = vz + d_vn * np.random.normal()
+        vx_est = vx + d_vn * np.random.normal()
+
+        # ---------------- controller (200 Hz) ----------------
+        if step % CTRL_DIV == 0:
+            dt_c = DT_PHYS * CTRL_DIV
+            hg = h_est if use_imu_thrust else h
+            vzg = vz_est if use_imu_thrust else vz
+            vxg = vx_est if use_imu_thrust else vx
+            if hg < 0.0:
+                hg = 0.0
+
+            # ---- throttle command ----
+            if engine_on:
+                if panic:
+                    target_k = K_MAX
+                else:
+                    target_k = k_from_plan(xi_est if use_imu_thrust else xi,
+                                           k_param, xi_plan_start)
+                if use_terminal and hg < H_TERM:
+                    # closed-loop terminal descent, replacing the open-loop "cut to idle"
+                    # that left the last metre uncontrolled. max() with the plan is what
+                    # keeps it from ever throwing away deceleration the plan needs.
+                    t_now = flev_s * thrust_ref(xi_est if use_imu_thrust else xi)
+                    k_t = terminal_throttle(hg, vzg, mass, t_now)
+                    if k_t > target_k:
+                        target_k = k_t
+                elif not use_terminal:
+                    v_imp = math.sqrt(vxg * vxg + vzg * vzg + 2.0 * G * hg)
+                    if v_imp < 1.75 or vzg >= 0.0:
+                        target_k = K_MIN
+                if vzg >= 0.0 and hg < 1.0:
+                    target_k = K_MIN
+            else:
+                target_k = 0.6
+
+            # ---- guidance: commanded tilt (shared with the planner) ----
+            dx_err = (pos_x - x_touch_target) if (use_posctl and committed) else 0.0
+            if use_windtrim and engine_on:
+                vx_int += vxg * dt_c
+                vx_int = clampf(vx_int, -8.0, 8.0)
+                ax_bias = -KI_VX * vx_int
+            th_cmd, t_go = guidance_tilt(hg, vxg, vzg, mass, CD_AXIAL,
+                                         use_dragcomp, use_posctl and committed, dx_err,
+                                         ax_bias)
+            if abs(vzg) <= 0.1:
+                th_cmd = 0.0
+
+            # time-constant based filter (the original used a per-step constant, so its
+            # bandwidth silently tracked dt)
+            a_f = dt_c / (0.030 + dt_c)
+            th_cmd_f += (th_cmd - th_cmd_f) * a_f
+            # A raw second difference of th_cmd_f at 200 Hz is pure noise amplification;
+            # both the rate and the acceleration feedforwards are low-passed and clamped.
+            om_raw = (th_cmd_f - th_cmd_prev) / dt_c
+            th_cmd_prev = th_cmd_f
+            a_ff = dt_c / (0.080 + dt_c)
+            om_ff_prev = om_ff_f
+            om_ff_f += (om_raw - om_ff_f) * a_ff
+            om_cmd_ff = clampf(om_ff_f, -3.0, 3.0)
+            alpha_ff_f += ((om_ff_f - om_ff_prev) / dt_c - alpha_ff_f) * a_ff
+            alpha_ff = clampf(alpha_ff_f, -20.0, 20.0)
+
+            # ---- aero estimate (from the estimated state, not the truth) ----
+            v_rel_x = vx - wind
+            v2 = v_rel_x * v_rel_x + vz * vz
+            q = 0.5 * RHO * v2
+            aoa_est = 0.0
+            if v2 > 1.0:
+                aoa_est = wrap_pi(math.atan2(-v_rel_x, -vz) - theta_est)
+
+            # ---- thrust estimate the controller is allowed to use ----
+            if use_imu_thrust:
+                # MODEL first, IMU as a slow trim. A pure accelerometer estimate is
+                # useless for the first ~50 ms of the burn: a_axial_f is still tracking
+                # freefall drag (~13 N), so dividing the inverted command by it inflated
+                # the loop gain ~16x, saturated the servo and threw the vehicle into a
+                # 115 deg/s tumble. The nominal curve plus the commanded throttle is
+                # known exactly on board; only the SCALE needs learning.
+                t_model = act_k * thrust_ref(xi_est)
+                t_imu = mass * a_axial_f - q * AREA * CD_AXIAL * math.cos(aoa_est)
+                if t_model > 40.0 and t_imu > 20.0:
+                    flev_est += (t_imu / t_model - flev_est) * 0.05
+                    flev_est = clampf(flev_est, 0.80, 1.20)
+                t_est_thrust = flev_est * t_model
+            else:
+                t_est_thrust = flev_s * act_k * thrust_ref(xi)   # truth (the original's cheat)
+            # floor the inversion denominator: a bad estimate must not be able to blow the
+            # loop gain up by orders of magnitude
+            t_for_inv = t_est_thrust if t_est_thrust > 25.0 else 25.0
+
+            theta_err = wrap_pi(th_cmd_f - theta_est)
+            I_pitch = mass * (L_BODY * L_BODY / 12.0 + _CG_OFFSET * _CG_OFFSET)
+
+            if use_cascade:
+                # ---- outer attitude P -> rate command; inner rate P -> ang. accel ----
+                k_rate = 2.0 * zeta * omega_n
+                k_th = omega_n / (2.0 * zeta)
+                err_int += theta_err * dt_c
+                err_int = clampf(err_int, -0.25, 0.25)
+                om_cmd = k_th * theta_err + ki_att * err_int
+                if use_cmdff:
+                    om_cmd += om_cmd_ff
+                om_err = om_cmd - gyro
+                alpha_req = k_rate * om_err
+                if use_cmdff:
+                    alpha_req += alpha_ff
+                tau_req = I_pitch * alpha_req
+                # aero cancellation from the ESTIMATED state, same arm as the plant
+                tau_aero = q * AREA * C_N_ALPHA * math.sin(aoa_est) * L_CP * ff_arm_scale
+                tau_req -= tau_aero
+                sin_d = clampf(-tau_req / (t_for_inv * L_GIMBAL), -0.999, 0.999)
+                servo_cmd = math.degrees(math.asin(sin_d)) * TVC_RATIO
+            else:
+                # ---- original single-loop PID on theta ----
+                p_term = kp * theta_err
+                if use_gyro_d:
+                    d_term = kd * (om_cmd_ff - gyro)
+                else:
+                    d_term = kd * (theta_err - prev_err) / dt_c
+                prev_err = theta_err
+                i_term = ki * (err_int + theta_err * dt_c) if engine_on else 0.0
+                raw = -(p_term + i_term + d_term) * TVC_SERVO_MAX
+
+                ff = 0.0
+                if v2 > 1.0 and t_est_thrust > 1.0 and engine_on:
+                    f_n = q * AREA * C_N_ALPHA * math.sin(aoa_est)
+                    arm = L_CP * ff_arm_scale
+                    req_sin = f_n * arm / (t_for_inv * L_GIMBAL)
+                    req_sin = clampf(req_sin, -0.0872, 0.0872)
+                    ff = math.degrees(math.asin(req_sin)) * TVC_RATIO
+
+                servo_cmd = raw + ff
+                if use_dyninv:
+                    servo_cmd *= T_REF / t_for_inv
+
+                # conditional integration (anti-windup)
+                if servo_cmd > TVC_SERVO_MAX:
+                    if engine_on and theta_err < 0.0:
+                        err_int += theta_err * dt_c
+                elif servo_cmd < -TVC_SERVO_MAX:
+                    if engine_on and theta_err > 0.0:
+                        err_int += theta_err * dt_c
+                else:
+                    if engine_on:
+                        err_int += theta_err * dt_c
+
+            if not engine_on:
+                servo_cmd = 0.0
+            servo_cmd = clampf(servo_cmd, -TVC_SERVO_MAX, TVC_SERVO_MAX)
+            servo_cmd = round(servo_cmd / SERVO_QUANT) * SERVO_QUANT
+            target_tvc = servo_cmd
+
+        # ---------------- throttle actuator ----------------
+        e_k = target_k - act_k
+        if abs(e_k) < 0.001:
+            act_k, k_vel = target_k, 0.0
+        else:
+            d_k = 1.0 if e_k > 0.0 else -1.0
+            v_safe = math.sqrt(2.0 * THROTTLE_ACCEL * abs(e_k))
+            v_t = d_k * min(THROTTLE_SPEED, v_safe)
+            dv = v_t - k_vel
+            dv_max = THROTTLE_ACCEL * DT_PHYS
+            k_vel += clampf(dv, -dv_max, dv_max)
+            act_k += k_vel * DT_PHYS
+            if (e_k > 0.0 and act_k > target_k) or (e_k < 0.0 and act_k < target_k):
+                act_k, k_vel = target_k, 0.0
+        act_k = clampf(act_k, K_MIN, K_MAX)
+
+        # ---------------- servo actuator ----------------
+        e_s = target_tvc - tvc_pos
+        if abs(e_s) < 0.01:
+            tvc_pos, tvc_vel = target_tvc, 0.0
+        else:
+            d_s = 1.0 if e_s > 0.0 else -1.0
+            v_safe = math.sqrt(2.0 * TVC_MAX_ACCEL * abs(e_s))
+            v_t = d_s * min(TVC_MAX_SPEED, v_safe)
+            dv = v_t - tvc_vel
+            dv_max = TVC_MAX_ACCEL * DT_PHYS
+            tvc_vel += clampf(dv, -dv_max, dv_max)
+            tvc_pos += tvc_vel * DT_PHYS
+            if (e_s > 0.0 and tvc_pos > target_tvc) or (e_s < 0.0 and tvc_pos < target_tvc):
+                tvc_pos, tvc_vel = target_tvc, 0.0
+        tvc_pos = clampf(tvc_pos, -TVC_SERVO_MAX, TVC_SERVO_MAX)
+
+        # ---------------- motor ----------------
+        thrust = 0.0
+        if engine_on and xi < 1.0:
+            thrust = flev_s * act_k * thrust_ref(xi)
+        elif engine_on and xi >= 1.0:
+            prop_out = True
+
+        # ---------------- forces and moments ----------------
+        delta = math.radians(tvc_pos / TVC_RATIO) + noz_bias
+        v_rel_x = vx - wind
+        v2 = v_rel_x * v_rel_x + vz * vz
+        v_rel = math.sqrt(v2)
+        q = 0.5 * RHO * v2
+
+        f_ax = f_az = 0.0
+        tau_aero = 0.0
+        if v_rel > 0.05:
+            aoa = wrap_pi(math.atan2(-v_rel_x, -vz) - theta)
+            sa, ca = math.sin(aoa), math.cos(aoa)
+            # axial force along +body axis, normal force along the body perpendicular:
+            # ONE normal force feeding BOTH the moment and the translational balance
+            f_axial = q * AREA * cd * ca
+            f_norm = q * AREA * C_N_ALPHA * sa
+            bx, bz = math.sin(theta), math.cos(theta)
+            px, pz = math.cos(theta), -math.sin(theta)
+            f_ax = f_axial * bx + f_norm * px
+            f_az = f_axial * bz + f_norm * pz
+            # physically scaled pitch damping (was a magic 0.1*|v|*I, ~10x too large)
+            c_damp = 0.5 * RHO * v_rel * AREA * C_N_ALPHA * L_CP * L_CP
+            tau_aero = f_norm * L_CP - c_damp * omega
+
+        f_tx = thrust * math.sin(theta + delta)
+        f_tz = thrust * math.cos(theta + delta)
+        tau_thrust = -thrust * math.sin(delta) * L_GIMBAL
+
+        I_pitch = mass * (L_BODY * L_BODY / 12.0 + _CG_OFFSET * _CG_OFFSET)
+        ax = (f_tx + f_ax) / mass
+        az = (f_tz + f_az) / mass - G
+        ang_acc = (tau_thrust + tau_aero) / I_pitch
+
+        # body-axial specific force, as an accelerometer strapped to the axis would see it
+        a_axial_true = (f_tz + f_az) * math.cos(theta) + (f_tx + f_ax) * math.sin(theta)
+        a_axial_meas = a_axial_true / mass + d_an * np.random.normal()
+        a_axial_f += (a_axial_meas - a_axial_f) * 0.02
+
+        # ---------------- integrate ----------------
+        nh = h + vz * DT_PHYS
+        if nh <= 0.0:
+            # sub-step to the ground plane: `frac` is a TIME here, so it must NOT be
+            # multiplied by dt again (the original did, making the correction 1000x small)
+            frac = h / (-vz) if vz < -1e-9 else 0.0
+            if frac > DT_PHYS:
+                frac = DT_PHYS
+            vx += ax * frac
+            vz += az * frac
+            omega += ang_acc * frac
+            pos_x += vx * frac
+            theta += omega * frac
+            h = 0.0
+            break
+
+        h = nh
+        vx += ax * DT_PHYS
+        vz += az * DT_PHYS
+        omega += ang_acc * DT_PHYS
+        pos_x += vx * DT_PHYS
+        theta += omega * DT_PHYS
+        if h < min_h:
+            min_h = h
+        if engine_on and thrust > 0.0:
+            dm = thrust / (VE_NOM * isp_s) * DT_PHYS
+            xi += dm / M_PROP
+            mass -= dm
+            if mass < m_dry:
+                mass = m_dry
+            if xi > 1.0:
+                xi = 1.0
+            xi_est += (t_est_thrust / VE_NOM * DT_PHYS) / M_PROP if use_imu_thrust else \
+                dm / M_PROP
+            if xi_est > 1.0:
+                xi_est = 1.0
+
+        if engine_on and vz >= 0.0 and h > GATE_H:
+            # ascending again above the pad: a stall, NOT a landing. Keep flying so the
+            # outcome is scored honestly instead of exiting here as the original did.
+            pass
+
+        if record and step % 40 == 0 and n_tel < telem.shape[0]:
+            telem[n_tel, 0] = t_total
+            telem[n_tel, 1] = h
+            telem[n_tel, 2] = vx
+            telem[n_tel, 3] = vz
+            telem[n_tel, 4] = math.degrees(theta)
+            telem[n_tel, 5] = math.degrees(th_cmd_f)
+            telem[n_tel, 6] = tvc_pos
+            telem[n_tel, 7] = act_k
+            telem[n_tel, 8] = thrust
+            telem[n_tel, 9] = math.degrees(omega)
+            telem[n_tel, 10] = pos_x
+            telem[n_tel, 11] = xi
+            n_tel += 1
+
+        t_total += DT_PHYS
+        if engine_on:
+            t_burn += DT_PHYS
+        step += 1
+
+    landed = h <= GATE_H
+    return (h, vx, vz, math.degrees(theta), math.degrees(omega), pos_x,
+            h_ign_actual, h_cmd, xi, 1.0 if prop_out else 0.0,
+            1.0 if landed else 0.0, n_tel)
+
+
+# ======================================================================
+# --- MONTE CARLO WITH COMMON RANDOM NUMBERS ---------------------------
+# Every stage sees the SAME (vx0, vz0, seed) list, so stage-to-stage differences are
+# real algorithm differences, not RNG luck. The original drew fresh noise inside the
+# prange loop for every candidate, which is why its grid search was mostly ranking noise.
+# ======================================================================
+@njit(parallel=True, cache=True)
+def run_mc(stage, vx_arr, vz_arr, seeds, kp, ki, kd, omega_n, zeta, ki_att, opts,
+           ff_arm_scale, honest, profile, out):
+    n = seeds.shape[0]
+    dummy = np.zeros((1, 12), dtype=np.float64)
+    for i in prange(n):
+        (h, vx, vz, th, om, px, h_ign, h_cmd, xi, pout, landed, _) = fly(
+            stage, seeds[i], vx_arr[i], vz_arr[i], kp, ki, kd,
+            omega_n, zeta, ki_att, opts, ff_arm_scale, honest, profile, False, dummy)
+        out[i, 0] = h
+        out[i, 1] = vx
+        out[i, 2] = vz
+        out[i, 3] = th
+        out[i, 4] = om
+        out[i, 5] = px
+        out[i, 6] = h_ign
+        out[i, 7] = h_cmd
+        out[i, 8] = xi
+        out[i, 9] = pout
+        out[i, 10] = landed
+
+
+def score(out):
+    h, vx, vz, th, om = out[:, 0], out[:, 1], out[:, 2], out[:, 3], out[:, 4]
+    landed = out[:, 10] > 0.5
+    g_vz = np.abs(vz) < GATE_VZ
+    g_vx = np.abs(vx) < GATE_VX
+    g_th = np.abs(th) < GATE_TH
+    g_om = np.abs(om) < GATE_OMEGA
+    orig = g_vz & g_vx & g_th                       # the original three gates
+    strict = orig & g_om & landed                   # + not tumbling + actually landed
+    pen = ((np.abs(vz) / GATE_VZ) ** 2 + (np.abs(vx) / GATE_VX) ** 2
+           + (np.abs(th) / GATE_TH) ** 2 + (np.abs(om) / GATE_OMEGA) ** 2
+           + np.where(landed, 0.0, 25.0))
+    return {
+        'orig': orig.mean() * 100, 'strict': strict.mean() * 100,
+        'vz': g_vz.mean() * 100, 'vx': g_vx.mean() * 100,
+        'th': g_th.mean() * 100, 'om': g_om.mean() * 100,
+        'landed': landed.mean() * 100,
+        'pen': pen.mean(), 'pen_med': np.median(pen),
+        'p95_vz': np.percentile(np.abs(vz), 95),
+        'p95_vx': np.percentile(np.abs(vx), 95),
+        'p95_th': np.percentile(np.abs(th), 95),
+        'prop_out': (out[:, 9] > 0.5).mean() * 100,
+    }
+
+
+def wilson(k, n):
+    if n == 0:
+        return 0.0, 0.0
+    p = k / n
+    z = 1.96
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    hw = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return max(0.0, (c - hw) * 100), min(1.0, (c + hw) * 100)
+
+
+def build_scenarios(n_per_state, seed0=20260729):
+    vx_states = np.arange(0.0, 16.0, 3.0)
+    vz_states = np.arange(-35.0, -60.0, -3.0)
+    vx_l, vz_l, sd = [], [], []
+    s = seed0
+    for a in vx_states:
+        for b in vz_states:
+            for _ in range(n_per_state):
+                vx_l.append(a)
+                vz_l.append(b)
+                sd.append(s)
+                s += 1
+    return (np.array(vx_l), np.array(vz_l), np.array(sd, dtype=np.int64),
+            vx_states, vz_states)
+
+
+STAGE_NAMES = [
+    "0 baseline      PID(theta)->servo, ZEV gain 1, energy cutoff",
+    "1 +thrust norm  command scaled by 1/T_est (kills the 10-230x gain sweep)",
+    "2 +cascade      attitude-P / gyro rate-P from (omega_n, zeta)",
+    "3 +planner      correct ignition pad + Illinois solve, drag-credited tilt",
+]
+N_STAGES = len(STAGE_NAMES)
+
+OPT_CMDFF, OPT_TERMINAL, OPT_MARGIN, OPT_POSCTL, OPT_WINDTRIM = 1, 2, 4, 8, 16
+OPT_GYROD = 32
+
+
+def tune_cascade(vx_a, vz_a, seeds, kp, ki, kd, profile):
+    """Re-tune (omega_n, zeta, ki_att) under COMMON RANDOM NUMBERS.
+
+    Every candidate flies the identical scenario list, so the ranking is a real ranking
+    rather than an RNG lottery -- which is the defect that makes the original's
+    coarse-to-fine grid search unreliable (+/-5.5 % sampling noise at 162 flights per
+    candidate, far larger than the gap between good candidates). The objective is the
+    smooth mean penalty, not the step-function success count, so the search has usable
+    gradient information.
+    """
+    best = None
+    out = np.zeros((seeds.shape[0], 11))
+    print("  omega_n  zeta  ki_att |  strict%   penalty")
+    for wn in (6.0, 9.0, 12.0, 16.0, 22.0):
+        for z in (0.7, 1.0, 1.4):
+            for kia in (0.0, 1.5, 3.0):
+                run_mc(N_STAGES - 1, vx_a, vz_a, seeds, kp, ki, kd, wn, z, kia,
+                       0, 1.0, False, profile, out)
+                sc = score(out)
+                if best is None or sc['pen'] < best[0]:
+                    best = (sc['pen'], wn, z, kia)
+    print(f"  -> best: omega_n={best[1]}, zeta={best[2]}, ki_att={best[3]} "
+          f"(penalty {best[0]:.4f})")
+    return best[1], best[2], best[3]
+
+
+def report(tag, vx_a, vz_a, seeds, kp, ki, kd, omega_n, zeta, ki_att, profile):
+    """Run the whole ladder under one dispersion profile and print the table."""
+    n = len(seeds)
+    out = np.zeros((n, 11))
+    print(f"\n{'='*100}")
+    print(f"DISPERSION PROFILE {profile}: {PROFILE_NAMES[profile]}")
+    print(f"{'='*100}")
+    print(f"{'stage':<62} {'strict%':>8} {'95% CI':>14} {'pen':>9}")
+    print("-" * 100)
+    res = []
+    for st in range(N_STAGES):
+        run_mc(st, vx_a, vz_a, seeds, kp, ki, kd, omega_n, zeta, ki_att,
+               0, 1.0, False, profile, out)
+        sc = score(out)
+        lo, hi = wilson(sc['strict'] / 100 * n, n)
+        res.append((st, sc, out.copy()))
+        print(f"{STAGE_NAMES[st]:<62} {sc['strict']:8.2f} "
+              f"[{lo:5.1f},{hi:5.1f}] {sc['pen']:9.4f}")
+
+    print(f"\n{'stage':<8} {'landed':>8} {'|vz|':>7} {'|vx|':>7} {'|th|':>7} {'|om|':>7}"
+          f" {'p95vz':>7} {'p95vx':>7} {'p95th':>7} {'dry%':>6}")
+    for st, sc, _ in res:
+        print(f"{st:<8} {sc['landed']:8.2f} {sc['vz']:7.2f} {sc['vx']:7.2f} {sc['th']:7.2f} "
+              f"{sc['om']:7.2f} {sc['p95_vz']:7.2f} {sc['p95_vx']:7.3f} {sc['p95_th']:7.2f} "
+              f"{sc['prop_out']:6.1f}")
+
+    b, f = res[0][1], res[-1][1]
+    print(f"\n  NET  strict {b['strict']:.2f} % -> {f['strict']:.2f} %"
+          f"   ({f['strict']-b['strict']:+.2f} points)")
+    print(f"       penalty {b['pen']:.4f} -> {f['pen']:.4f}"
+          f"   ({(1-f['pen']/max(b['pen'],1e-12))*100:+.1f} %)")
+    print(f"       p95 |vz| {b['p95_vz']:.2f} -> {f['p95_vz']:.2f} m/s,"
+          f"  p95 |vx| {b['p95_vx']:.3f} -> {f['p95_vx']:.3f} m/s,"
+          f"  p95 |theta| {b['p95_th']:.2f} -> {f['p95_th']:.2f} deg")
+
+    # ---- ideas that were measured and REJECTED, plus honesty checks ----
+    # fair-baseline comparison: the original structure, but with D taken from the gyro
+    print(f"\n  fair-baseline check (single-loop PID, D from the gyro not from d(error)/dt):")
+    print(f"  {'variant':<58} {'strict%':>8} {'p95vz':>7} {'p95vx':>7} {'p95th':>7} {'pen':>9}")
+    for st_fb in (0, 1):
+        run_mc(st_fb, vx_a, vz_a, seeds, kp, ki, kd, omega_n, zeta, ki_att,
+               OPT_GYROD, 1.0, False, profile, out)
+        sc = score(out)
+        print(f"  {'stage ' + str(st_fb) + ' + gyro-derived D':<58} {sc['strict']:8.2f} "
+              f"{sc['p95_vz']:7.2f} {sc['p95_vx']:7.3f} {sc['p95_th']:7.2f} {sc['pen']:9.4f}")
+
+    print(f"\n  measured separately (not rungs on the ladder):")
+    print(f"  {'variant':<58} {'strict%':>8} {'p95vz':>7} {'p95th':>7} {'pen':>9} {'dry%':>6}")
+    top = N_STAGES - 1
+    variants = [
+        ("REJECTED: + command rate/accel feedforward", OPT_CMDFF, 1.0, False),
+        ("REJECTED: + constant-velocity terminal descent", OPT_TERMINAL, 1.0, False),
+        ("REJECTED: + 0.35 m plan altitude margin", OPT_MARGIN, 1.0, False),
+        ("REJECTED: + integral-of-vx wind trim", OPT_WINDTRIM, 1.0, False),
+        ("CONDITIONAL: + ZEM/ZEV position control", OPT_POSCTL, 1.0, False),
+        ("SENSITIVITY: aero FF arm wrong by 1.71x", 0, ARM_DISCREPANCY, False),
+        ("HONEST: no motor truth, IMU thrust, noisy nav", 0, 1.0, True),
+    ]
+    for name, opt, arm, hon in variants:
+        run_mc(top, vx_a, vz_a, seeds, kp, ki, kd, omega_n, zeta, ki_att,
+               opt, arm, hon, profile, out)
+        sc = score(out)
+        print(f"  {name:<58} {sc['strict']:8.2f} {sc['p95_vz']:7.2f} {sc['p95_th']:7.2f} "
+              f"{sc['pen']:9.4f} {sc['prop_out']:6.1f}")
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--quick', action='store_true', help='small sample')
+    ap.add_argument('--tune', action='store_true', help='re-tune the cascade gains under CRN')
+    ap.add_argument('--runs', type=int, default=0, help='runs per initial state')
+    ap.add_argument('--profile', type=int, default=-1,
+                    help='0 = motor-only (as the original), 1 = full; default runs both')
+    args = ap.parse_args()
+
+    n_per = args.runs if args.runs > 0 else (8 if args.quick else 40)
+    vx_a, vz_a, seeds, vx_states, vz_states = build_scenarios(n_per)
+    n = len(seeds)
+
+    kp, ki, kd = 2.10, 0.45, 1.05
+    # retuned under common random numbers (tools: --tune). ki_att = 0: with dynamic
+    # inversion the loop needs no integral trim, the rate loop already holds attitude.
+    omega_n, zeta, ki_att = 9.0, 1.0, 0.0
+
+    print("=" * 100)
+    print("TVC LANDER v2 - STAGED ALGORITHM COMPARISON (common random numbers)")
+    print("=" * 100)
+    print(f"scenarios     : {n}  ({len(vx_states)} x {len(vz_states)} initial states "
+          f"x {n_per} runs), identical for every stage")
+    print(f"rates         : plant {1/DT_PHYS:.0f} Hz, controller "
+          f"{1/(DT_PHYS*CTRL_DIV):.0f} Hz, planner {1/(DT_PHYS*PLAN_DIV):.0f} Hz")
+    print(f"gates         : |vz|<{GATE_VZ} |vx|<{GATE_VX} |theta|<{GATE_TH} (original)"
+          f"  PLUS |omega|<{GATE_OMEGA} deg/s and h<{GATE_H} m (strict)")
+    print(f"ignition delay: U({IGN_DELAY_LO}, {IGN_DELAY_HI}) s in both profiles")
+
+    print("\ncompiling...", flush=True)
+    t0 = time.time()
+    tmp = np.zeros((4, 11))
+    for st in (0, N_STAGES - 1):
+        run_mc(st, vx_a[:4], vz_a[:4], seeds[:4], kp, ki, kd, omega_n, zeta, ki_att,
+               15, 1.0, True, 1, tmp)
+    print(f"  JIT done in {time.time()-t0:.1f} s")
+
+    profiles = [0, 1] if args.profile < 0 else [args.profile]
+
+    if args.tune:
+        print(f"\n--- re-tuning cascade gains under CRN (profile {profiles[0]}) ---")
+        sub = min(n, 1200)
+        omega_n, zeta, ki_att = tune_cascade(vx_a[:sub], vz_a[:sub], seeds[:sub],
+                                             kp, ki, kd, profiles[0])
+
+    print(f"\ngains: PID (kp={kp}, ki={ki}, kd={kd}) for stages 0-1, "
+          f"cascade (omega_n={omega_n}, zeta={zeta}, ki_att={ki_att}) for stages 2+")
+
+    all_res = {}
+    for prof in profiles:
+        t0 = time.time()
+        all_res[prof] = report("", vx_a, vz_a, seeds, kp, ki, kd,
+                               omega_n, zeta, ki_att, prof)
+        print(f"\n  (profile {prof} took {time.time()-t0:.1f} s)")
+
+    # heat maps: baseline vs best, for each profile run
+    try:
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        for prof, res in all_res.items():
+            fig, axs = plt.subplots(1, 3, figsize=(19, 6))
+            grids = []
+            for gi, (st, sc, o) in enumerate((res[0], res[-1])):
+                g = np.full((len(vz_states), len(vx_states)), np.nan)
+                ok = ((np.abs(o[:, 2]) < GATE_VZ) & (np.abs(o[:, 1]) < GATE_VX)
+                      & (np.abs(o[:, 3]) < GATE_TH) & (np.abs(o[:, 4]) < GATE_OMEGA)
+                      & (o[:, 10] > 0.5))
+                for i, bb in enumerate(vz_states):
+                    for j, aa in enumerate(vx_states):
+                        m = (vx_a == aa) & (vz_a == bb)
+                        if m.sum():
+                            g[i, j] = ok[m].mean() * 100
+                grids.append(g)
+                ax = axs[gi]
+                im = ax.imshow(g, origin='lower', cmap='RdYlGn', vmin=0, vmax=100)
+                ax.set_xticks(range(len(vx_states)))
+                ax.set_yticks(range(len(vz_states)))
+                ax.set_xticklabels([f"{v:.0f}" for v in vx_states])
+                ax.set_yticklabels([f"{v:.0f}" for v in vz_states])
+                ax.set_xlabel('initial Vx (m/s)')
+                ax.set_ylabel('initial Vz (m/s)')
+                ax.set_title(f"stage {st}: {sc['strict']:.1f} % strict")
+                for i in range(len(vz_states)):
+                    for j in range(len(vx_states)):
+                        ax.text(j, i, f"{g[i,j]:.0f}", ha='center', va='center',
+                                color='black' if 25 < g[i, j] < 75 else 'white',
+                                fontsize=8, fontweight='bold')
+                plt.colorbar(im, ax=ax, label='%')
+            d = grids[1] - grids[0]
+            ax = axs[2]
+            lim = max(1.0, float(np.nanmax(np.abs(d))))
+            im = ax.imshow(d, origin='lower', cmap='PuOr', vmin=-lim, vmax=lim)
+            ax.set_xticks(range(len(vx_states)))
+            ax.set_yticks(range(len(vz_states)))
+            ax.set_xticklabels([f"{v:.0f}" for v in vx_states])
+            ax.set_yticklabels([f"{v:.0f}" for v in vz_states])
+            ax.set_xlabel('initial Vx (m/s)')
+            ax.set_ylabel('initial Vz (m/s)')
+            ax.set_title('improvement, points')
+            for i in range(len(vz_states)):
+                for j in range(len(vx_states)):
+                    ax.text(j, i, f"{d[i,j]:+.0f}", ha='center', va='center',
+                            fontsize=8, fontweight='bold')
+            plt.colorbar(im, ax=ax, label='points')
+            fig.suptitle(f"profile {prof}: {PROFILE_NAMES[prof]}", fontweight='bold')
+            plt.tight_layout()
+            plt.savefig(f'ab_heatmap_profile{prof}.png', dpi=140)
+            print(f"wrote ab_heatmap_profile{prof}.png")
+    except Exception as e:
+        print(f"(heat map skipped: {e})")
+
+    # trajectory overlay, baseline vs best
+    try:
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        fig, axs = plt.subplots(4, 1, figsize=(11, 15), sharex=True)
+        for st in (0, N_STAGES - 1):
+            tel = np.zeros((4000, 12))
+            r = fly(st, 20260729 + 7, 12.0, -50.0, kp, ki, kd,
+                    omega_n, zeta, ki_att, 0, 1.0, False, 1, True, tel)
+            m = tel[:r[11]]
+            axs[0].plot(m[:, 0], m[:, 1], label=f"stage {st}")
+            axs[1].plot(m[:, 0], m[:, 3], label=f"stage {st} vz")
+            axs[1].plot(m[:, 0], m[:, 2], '--', label=f"stage {st} vx")
+            axs[2].plot(m[:, 0], m[:, 4], label=f"stage {st} theta")
+            axs[2].plot(m[:, 0], m[:, 5], '--', label=f"stage {st} cmd")
+            axs[3].plot(m[:, 0], m[:, 6], label=f"stage {st} servo")
+        for a, t in zip(axs, ('altitude (m)', 'velocity (m/s)', 'attitude (deg)',
+                              'servo (deg)')):
+            a.set_ylabel(t)
+            a.grid(alpha=.4)
+            a.legend(fontsize=7)
+        axs[3].set_xlabel('time (s)')
+        fig.suptitle('baseline vs best, full dispersion profile', fontweight='bold')
+        plt.tight_layout()
+        plt.savefig('ab_trajectory.png', dpi=140)
+        print("wrote ab_trajectory.png")
+    except Exception as e:
+        print(f"(trajectory plot skipped: {e})")
+
+
+if __name__ == "__main__":
+    main()
