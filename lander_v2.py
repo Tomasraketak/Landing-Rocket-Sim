@@ -155,11 +155,25 @@ GATE_OMEGA = 60.0        # deg/s, added: a vehicle may not be tumbling at touchd
 GATE_H = 0.25            # added: it must actually be ON THE GROUND
 
 # ======================================================================
-# --- MOTOR: thrust indexed by BURNED PROPELLANT FRACTION ---------------
-# The original indexed the curve by wall-clock burn time, so throttling down silently
-# threw propellant away and the motor always quit at t=1.75 s. Indexing by burned
-# fraction conserves total impulse exactly and lets a part-throttle burn last longer,
-# which also exposes the real suicide-burn failure mode: running the tanks dry.
+# --- MOTOR: SOLID grain with a thrust-diverting throttle clamp ---------
+#
+# The landing motor is a SOLID motor. Its throttle clamp diverts exhaust symmetrically to
+# both sides, cutting axial thrust without producing a net side force. Three consequences,
+# and they are the opposite of what a throttleable liquid engine would give:
+#
+#   1. The grain burns on its OWN schedule. Clamping does not slow it down, so thrust is
+#      correctly a function of WALL-CLOCK burn time -- exactly as the original had it.
+#   2. Diverted momentum is genuinely WASTED. Total delivered impulse is not conserved
+#      under throttling, and part throttle does NOT extend the burn.
+#   3. Therefore the burn duration is a HARD constraint: the whole landing must fit inside
+#      ~1.7 s, and no amount of throttling buys more time.
+#
+# Mass flow follows the RAW (pre-clamp) thrust, because the grain regresses regardless of
+# where the exhaust is pointed. The original used the post-clamp thrust, which understates
+# propellant consumption whenever the clamp is active.
+#
+# `tau` below is normalised burn progress in [0, 1] -- wall-clock burn time divided by the
+# dispersed burn duration. It advances at a rate set only by the grain, never by the clamp.
 # ======================================================================
 _CURVE = np.array([
     [0.00, 0.0], [0.02, 215.0], [0.25, 222.0], [0.50, 228.0],
@@ -170,43 +184,31 @@ _CURVE = np.array([
 
 
 def _build_motor_tables(curve):
-    """Tabulate full-throttle thrust against burned-propellant fraction.
+    """Tabulate thrust against NORMALISED burn time tau = t / burn_duration.
 
-    Both zero-thrust end points are dropped, for two different reasons:
-
-    * leading (t=0, F=0): indexed by propellant rather than time it is a fixed point
-      (thrust 0 -> no mass flow -> xi never advances -> the motor can never light).
-    * trailing (t=1.75, F=0): thrust -> 0 as xi -> 1 makes the approach to burnout
-      asymptotic, so the burn never terminates in finite time.
-
-    Together they represent the ignition transient and the tail-off: 0.84 % of total
-    impulse, so treating both as instantaneous is the right call.
+    Both zero-thrust end points are kept: on a time clock they are the real ignition
+    transient and tail-off, and neither causes trouble because tau advances on the grain's
+    own schedule rather than on delivered thrust.
     """
-    if curve[0, 1] <= 0.0:
-        curve = curve[1:]
-    if curve[-1, 1] <= 0.0:
-        curve = curve[:-1]
     t, f = curve[:, 0], curve[:, 1]
     cum = np.zeros(len(t))
     for i in range(1, len(t)):
         cum[i] = cum[i - 1] + 0.5 * (f[i] + f[i - 1]) * (t[i] - t[i - 1])
-    return (cum / cum[-1]).copy(), f.copy(), cum[-1]
+    return (t / t[-1]).copy(), f.copy(), cum[-1], t[-1]
 
 
-XI_TAB, F_TAB, I_TOTAL = _build_motor_tables(_CURVE)
-VE_NOM = I_TOTAL / M_PROP           # nominal effective exhaust velocity [m/s]
-NOMINAL_BURN_T = _CURVE[-1, 0]
+XI_TAB, F_TAB, I_TOTAL, NOMINAL_BURN_T = _build_motor_tables(_CURVE)
+# propellant consumed per N.s of RAW impulse -- a property of the grain, not of the clamp
+MASS_PER_IMPULSE = M_PROP / I_TOTAL
 
 
 @njit(cache=True, inline='always')
 def thrust_ref(xi):
-    """Full-throttle reference thrust at burned-propellant fraction xi."""
+    """Un-clamped reference thrust at normalised burn progress tau in [0, 1]."""
     if xi < 0.0:
         return 0.0
     if xi >= 1.0:
         return 0.0
-    if xi <= XI_TAB[0]:
-        return F_TAB[0]
     for i in range(XI_TAB.shape[0] - 1):
         if XI_TAB[i] <= xi <= XI_TAB[i + 1]:
             span = XI_TAB[i + 1] - XI_TAB[i]
@@ -369,12 +371,15 @@ def project_miss(h0, vx0, vz0, xi0, mass0, act_k0, k_param, xi_start,
     h, vx, vz = h0, vx0, vz0
     xi, mass, act_k = xi0, mass0, act_k0
     dx = x_rel
-    ve = VE_NOM * isp_scale
+    # isp_scale = total-impulse scale (grain), flevel_scale = burn-RATE scale.
+    # A hotter grain burns faster and harder: thrust scales by isp*rate, duration by 1/rate.
+    f_scale = isp_scale * flevel_scale
+    tau_rate = flevel_scale / NOMINAL_BURN_T
     kd_area = 0.5 * RHO * AREA * cd
     t = 0.0
     while t < 12.0:
         tgt_k = k_from_plan(xi, k_param, xi_start)
-        t_avail = flevel_scale * thrust_ref(xi)
+        t_avail = f_scale * thrust_ref(xi)
         if terminal and terminal_active(h, vz):
             k_t = terminal_throttle(h, vz, mass, t_avail)
             if k_t > tgt_k:
@@ -392,9 +397,8 @@ def project_miss(h0, vx0, vz0, xi0, mass0, act_k0, k_param, xi_start,
         else:
             act_k = tgt_k
 
-        thrust = flevel_scale * act_k * thrust_ref(xi)
-        if xi >= 1.0:
-            thrust = 0.0
+        raw = f_scale * thrust_ref(xi)
+        thrust = act_k * raw
 
         v_rel = math.sqrt(vx * vx + vz * vz)
         drag = kd_area * v_rel * v_rel
@@ -422,14 +426,14 @@ def project_miss(h0, vx0, vz0, xi0, mass0, act_k0, k_param, xi_start,
         dx += vx * dt
         vx += ax * dt
         vz = nvz
-        if thrust > 0.0:
-            dm = thrust / ve * dt
-            xi += dm / M_PROP
-            mass -= dm
-            if mass < M_DRY:
-                mass = M_DRY
+        # the grain regresses on its own schedule, whatever the clamp is doing
+        if xi < 1.0:
+            xi += tau_rate * dt
             if xi > 1.0:
                 xi = 1.0
+            mass -= raw * MASS_PER_IMPULSE * dt
+            if mass < M_DRY:
+                mass = M_DRY
         t += dt
     return h
 
@@ -632,8 +636,12 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     d_att = DISP[profile, 14]
     d_attn = DISP[profile, 15]
 
-    isp_s = 1.0 + d_isp * np.random.normal()
-    flev_s = 1.0 + d_flev * np.random.normal()
+    isp_s = 1.0 + d_isp * np.random.normal()       # total-impulse scale (grain energy)
+    flev_s = 1.0 + d_flev * np.random.normal()      # burn-RATE scale (grain temperature)
+    if flev_s < 0.7:
+        flev_s = 0.7
+    f_scale = isp_s * flev_s                        # thrust magnitude scale
+    tau_rate = flev_s / NOMINAL_BURN_T              # normalised burn progress per second
     m_dry = M_DRY * (1.0 + d_mdry * np.random.normal())
     cd = CD_AXIAL * (1.0 + d_cd * np.random.normal())
     if cd < 0.3:
@@ -806,7 +814,7 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
                     # closed-loop terminal descent, replacing the open-loop "cut to idle"
                     # that left the last metre uncontrolled. max() with the plan is what
                     # keeps it from ever throwing away deceleration the plan needs.
-                    t_now = flev_s * thrust_ref(xi_est if use_imu_thrust else xi)
+                    t_now = f_scale * thrust_ref(xi_est if use_imu_thrust else xi)
                     k_t = terminal_throttle(hg, vzg, mass, t_now)
                     if k_t > target_k:
                         target_k = k_t
@@ -869,7 +877,7 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
                     flev_est = clampf(flev_est, 0.80, 1.20)
                 t_est_thrust = flev_est * t_model
             else:
-                t_est_thrust = flev_s * act_k * thrust_ref(xi)   # truth (the original's cheat)
+                t_est_thrust = f_scale * act_k * thrust_ref(xi)   # truth (the original's cheat)
             # floor the inversion denominator: a bad estimate must not be able to blow the
             # loop gain up by orders of magnitude
             t_for_inv = t_est_thrust if t_est_thrust > 25.0 else 25.0
@@ -969,9 +977,11 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         tvc_pos = clampf(tvc_pos, -TVC_SERVO_MAX, TVC_SERVO_MAX)
 
         # ---------------- motor ----------------
+        raw_thrust = 0.0
         thrust = 0.0
         if engine_on and xi < 1.0:
-            thrust = flev_s * act_k * thrust_ref(xi)
+            raw_thrust = f_scale * thrust_ref(xi)
+            thrust = act_k * raw_thrust
         elif engine_on and xi >= 1.0:
             prop_out = True
 
@@ -1037,16 +1047,17 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         theta += omega * DT_PHYS
         if h < min_h:
             min_h = h
-        if engine_on and thrust > 0.0:
-            dm = thrust / (VE_NOM * isp_s) * DT_PHYS
-            xi += dm / M_PROP
-            mass -= dm
-            if mass < m_dry:
-                mass = m_dry
+        if engine_on and xi < 1.0:
+            # burn progress advances on the grain clock, independent of the clamp
+            xi += tau_rate * DT_PHYS
             if xi > 1.0:
                 xi = 1.0
-            xi_est += (t_est_thrust / VE_NOM * DT_PHYS) / M_PROP if use_imu_thrust else \
-                dm / M_PROP
+            mass -= raw_thrust * MASS_PER_IMPULSE * DT_PHYS
+            if mass < m_dry:
+                mass = m_dry
+            # on board, burn progress is just a timer: the only thing the flight computer
+            # needs is elapsed burn time over its best estimate of the burn duration
+            xi_est += (1.0 / NOMINAL_BURN_T) * DT_PHYS if use_imu_thrust else tau_rate * DT_PHYS
             if xi_est > 1.0:
                 xi_est = 1.0
 

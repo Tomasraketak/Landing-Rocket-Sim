@@ -16,12 +16,17 @@ Run it yourself: `python3 lander_v2.py --runs 60`
 Three lines. `d_term = kd*(theta_err - prev_err)/dt` differentiates a *noisy attitude
 estimate*; with 0.1 deg of attitude noise at 200 Hz that injects ~0.35 rad/s of pure noise
 into D, which after the x10 servo scaling saturates the actuator. Under realistic sensor
-noise this alone takes the original from **14.5 % to 76.2 %**.
+noise this alone takes the original from **8.2 % to 71.4 %**.
 
 **2. Then replace the single loop with a cascaded attitude/rate loop, output converted to a
-nozzle angle by dynamic inversion.** Takes it to **100.0 %** under your dispersions
-(**91.9 %** under harsh ones), with 95th-percentile attitude error **6.33 deg -> 0.39 deg**
-and horizontal touchdown velocity **0.868 -> 0.119 m/s**.
+nozzle angle by dynamic inversion.** Takes it to **86.5 %** under your dispersions
+(**81.3 %** under harsh ones), with 95th-percentile attitude error **14.29 deg -> 4.52 deg**
+and horizontal touchdown velocity **0.812 -> 0.271 m/s**.
+
+Those two ceilings are set by the MOTOR, not the controller: the solid grain's wasted clamp
+impulse makes entries above |vz| ~ 47-50 m/s infeasible at any gain. Restricted to the
+feasible envelope the cascade lands ~100 % of the time. See RESULTS.md and
+docs/PHYSICS_REVIEW.md 4.1.
 
 Nothing else in this study comes close to those two.
 
@@ -34,15 +39,19 @@ thrust variation, nothing else.
 
 | stage | strict % | 95% CI | penalty | p95 \|vz\| | p95 \|vx\| | p95 \|θ\| |
 |---|---|---|---|---|---|---|
-| 0 baseline (your control law, corrected physics) | 91.79 | [90.8, 92.7] | 0.564 | 1.52 | 0.868 | 6.33° |
-| 0 + **D from the gyro** (3-line change) | 99.23 | — | 0.397 | 1.51 | 0.663 | 2.38° |
-| 1 + thrust normalisation alone | 79.88 | [78.5, 81.2] | 1.348 | 1.51 | 1.964 | 6.13° |
-| 2 + cascaded attitude/rate loop | **100.00** | [99.9, 100] | 0.239 | 1.46 | 0.119 | 0.39° |
-| 3 + corrected ignition pad, Illinois solve | **100.00** | [99.9, 100] | 0.237 | 1.46 | 0.100 | 0.30° |
+| 0 baseline (your control law, corrected physics) | 72.13 | [70.6, 73.6] | 1.782 | 7.52 | 0.812 | 14.29° |
+| 0 + **D from the gyro** (3-line change) | 85.99 | — | 1.433 | 7.52 | 0.498 | 9.16° |
+| 1 + thrust normalisation alone | 56.73 | [55.0, 58.4] | 2.499 | 7.52 | 0.979 | 22.13° |
+| 2 + cascaded attitude/rate loop | **86.48** | [85.3, 87.6] | 1.162 | 7.52 | 0.271 | 4.52° |
+| 3 + corrected ignition pad, Illinois solve | 82.25 | [80.9, 83.5] | 1.519 | 8.44 | 0.387 | 4.59° |
 
-Under the full dispersion profile the same ladder runs 14.48 % -> 76.20 % (gyro D) ->
-91.85 % (cascade) -> 92.28 %. The baseline's collapse to 14.5 % there is the single most
-important finding in this study; see RESULTS.md.
+The p95 |vz| column barely moves because it is set by the motor, not the controller: the
+|vz| gate caps every row near 86 % because the solid grain runs out at the top of the entry
+envelope. Judge the controller by p95 |vx| and p95 |theta|, which improve 3x.
+
+Under the full dispersion profile the same ladder runs 8.21 % -> 71.36 % (gyro D) ->
+81.27 % (cascade) -> 77.01 %. The baseline's collapse to 8.2 % there is the single most
+important control finding in this study; see RESULTS.md.
 
 Gates: `|vz|<3`, `|vx|<0.75`, `|θ|<10°` (yours) **plus** `|ω|<60 °/s` and `h<0.25 m` — the
 two the original omitted. "penalty" is the smooth quadratic cost; it discriminates even when
@@ -74,7 +83,7 @@ servo = degrees(asin(sin_delta)) * TVC_RATIO
 
 Now the closed-loop response is independent of thrust.
 
-**Measured on its own it is worse** (91.8% → 79.9%), and the reason is instructive: rescaling
+**Measured on its own it is worse** (72.1% → 56.7%), and the reason is instructive: rescaling
 the command changes the effective gain, so PID constants tuned for the un-normalised loop are
 no longer right. Dynamic inversion is not a drop-in — it only pays off with gains expressed
 in units that survive the change, which is what stage 2 provides. Reported as a rung anyway,
@@ -110,9 +119,9 @@ Retuned under common random numbers (`--tune`), the optimum is
 **ω_n = 9.0 rad/s, ζ = 1.0, k_i = 0** — and the integral term is genuinely unnecessary: with
 dynamic inversion the rate loop already holds attitude against the nozzle bias.
 
-Result: **100.00%** strict, p95 |θ| = **0.39°** (from 6.33°), p95 |vx| = **0.119 m/s** (from
-0.868). Under the harsh profile it is also the single biggest gain. This is the change to
-make.
+Result: **86.48%** strict, p95 |θ| = **4.52°** (from 14.29°), p95 |vx| = **0.271 m/s** (from
+0.812). Under the harsh profile it is the single biggest gain by far (8.2% -> 81.3%). This is
+the change to make.
 
 ## 3. Corrected ignition pad + Illinois solve — free performance and 25× less compute
 

@@ -22,66 +22,73 @@ def check(name, cond, detail=""):
 
 
 print("=" * 72)
-print("MOTOR MODEL (thrust indexed by burned propellant fraction)")
+print("MOTOR MODEL (solid grain, thrust indexed by normalised burn time)")
 print("=" * 72)
-check("thrust at xi=0 is the ignition thrust, not zero",
-      L.thrust_ref(0.0) > 100.0, f"thrust_ref(0) = {L.thrust_ref(0.0):.1f} N")
-check("thrust at xi=1 is zero", L.thrust_ref(1.0) == 0.0)
-check("xi table is strictly increasing", bool(np.all(np.diff(L.XI_TAB) > 0)))
+check("thrust is zero before ignition transient completes", L.thrust_ref(0.0) == 0.0)
+check("thrust at tau=1 is zero (burnout)", L.thrust_ref(1.0) == 0.0)
+check("tau table is strictly increasing", bool(np.all(np.diff(L.XI_TAB) > 0)))
 check("peak thrust preserved from the curve",
       abs(L.F_TAB.max() - 230.0) < 1e-9, f"{L.F_TAB.max():.1f} N")
-print(f"  I_TOTAL = {L.I_TOTAL:.2f} N.s, VE_NOM = {L.VE_NOM:.1f} m/s "
-      f"(Isp = {L.VE_NOM/9.81:.1f} s)")
+print(f"  I_TOTAL = {L.I_TOTAL:.2f} N.s, burn duration = {L.NOMINAL_BURN_T:.2f} s, "
+      f"{L.MASS_PER_IMPULSE*1e3:.4f} g propellant per N.s")
 
 
-def burn_open_loop(k_cmd, isp_s=1.0, flev_s=1.0, dt=1e-4):
-    """Integrate the motor alone at a fixed throttle and report impulse + duration."""
-    xi, t, imp = 0.0, 0.0, 0.0
-    ve = L.VE_NOM * isp_s
-    while xi < 1.0 and t < 60.0:
-        thrust = flev_s * k_cmd * L.thrust_ref(xi)
-        if thrust <= 0.0:
-            break
-        imp += thrust * dt
-        xi += (thrust / ve * dt) / L.M_PROP
+def burn_open_loop(k_cmd, imp_s=1.0, rate_s=1.0, dt=1e-4):
+    """Integrate the SOLID motor at a fixed clamp setting.
+
+    Returns delivered (axial) impulse, burn duration, and propellant consumed. The clamp
+    reduces delivered impulse but changes neither the duration nor the mass consumed.
+    """
+    tau, t, imp, used = 0.0, 0.0, 0.0, 0.0
+    f_scale = imp_s * rate_s
+    tau_rate = rate_s / L.NOMINAL_BURN_T
+    while tau < 1.0 and t < 60.0:
+        raw = f_scale * L.thrust_ref(tau)
+        imp += k_cmd * raw * dt
+        used += raw * L.MASS_PER_IMPULSE * dt
+        tau += tau_rate * dt
         t += dt
-    return imp, t
+    return imp, t, used
 
 
 print()
 print("=" * 72)
-print("PROPELLANT BUDGET IS CONSERVED UNDER THROTTLING")
+print("SOLID MOTOR + THRUST-DIVERTING CLAMP")
 print("=" * 72)
-print(f"  {'throttle':>9} {'impulse':>10} {'burn time':>11} {'vs nominal':>11}")
-imp_full, t_full = burn_open_loop(1.0)
+print(f"  {'clamp k':>8} {'axial impulse':>14} {'burn time':>11} {'propellant':>11} {'wasted':>8}")
+imp_full, t_full, used_full = burn_open_loop(1.0)
 for k in (1.0, 0.75, 0.50, 0.25, 0.10):
-    imp, t = burn_open_loop(k)
-    print(f"  {k:9.2f} {imp:10.2f} {t:11.3f} s {imp/imp_full:10.4f}")
-check("total impulse independent of throttle history (within 0.5 %)",
-      all(abs(burn_open_loop(k)[0] / imp_full - 1.0) < 0.005
-          for k in (0.75, 0.5, 0.25)))
-check("part throttle extends the burn (impulse clock, not wall clock)",
-      burn_open_loop(0.5)[1] > 1.7 * t_full,
-      f"k=0.5 burns {burn_open_loop(0.5)[1]:.2f} s vs {t_full:.2f} s at full")
-_span = L.XI_TAB.shape[0]
-_t_expect = L._CURVE[-2, 0] - L._CURVE[1, 0]   # curve span minus the stripped end points
-check("full-throttle burn time matches the curve span",
-      abs(t_full - _t_expect) < 0.05, f"{t_full:.3f} s vs curve span {_t_expect:.3f} s")
-check("delivered impulse matches ve * M_PROP",
-      abs(imp_full - L.VE_NOM * L.M_PROP) / imp_full < 0.005,
-      f"{imp_full:.2f} vs {L.VE_NOM*L.M_PROP:.2f} N.s")
+    imp, t, used = burn_open_loop(k)
+    print(f"  {k:8.2f} {imp:14.2f} {t:11.3f} s {used:11.4f} "
+          f"{(1-imp/imp_full)*100:7.1f} %")
+check("clamping WASTES impulse (solid motor, diverted momentum is lost)",
+      abs(burn_open_loop(0.5)[0] / imp_full - 0.5) < 0.02,
+      f"k=0.5 delivers {burn_open_loop(0.5)[0]/imp_full*100:.1f} % of full impulse")
+check("clamping does NOT extend the burn",
+      abs(burn_open_loop(0.25)[1] / t_full - 1.0) < 0.01,
+      f"k=0.25 burns {burn_open_loop(0.25)[1]:.3f} s vs {t_full:.3f} s")
+check("propellant consumed is independent of the clamp",
+      abs(burn_open_loop(0.25)[2] / used_full - 1.0) < 0.01,
+      f"{burn_open_loop(0.25)[2]:.4f} vs {used_full:.4f} kg")
+check("full burn consumes the whole grain",
+      abs(used_full - L.M_PROP) / L.M_PROP < 0.01,
+      f"{used_full:.4f} vs M_PROP {L.M_PROP} kg")
+check("burn duration matches the curve", abs(t_full - L.NOMINAL_BURN_T) < 0.02,
+      f"{t_full:.3f} s vs {L.NOMINAL_BURN_T:.2f} s")
 
 print()
 print("=" * 72)
-print("DISPERSION SCALING")
+print("DISPERSION SCALING (solid grain)")
 print("=" * 72)
-i_hi, t_hi = burn_open_loop(1.0, isp_s=1.10)
-i_lo, t_lo = burn_open_loop(1.0, flev_s=1.10)
-print(f"  +10 % Isp    : impulse {i_hi/imp_full:6.3f}x, duration {t_hi/t_full:6.3f}x")
-print(f"  +10 % thrust : impulse {i_lo/imp_full:6.3f}x, duration {t_lo/t_full:6.3f}x")
-check("higher Isp raises total impulse", i_hi / imp_full > 1.05)
-check("higher thrust level shortens the burn at fixed propellant",
-      t_lo / t_full < 0.96, f"{t_lo/t_full:.3f}x")
+i_e, t_e, m_e = burn_open_loop(1.0, imp_s=1.10)
+i_r, t_r, m_r = burn_open_loop(1.0, rate_s=1.10)
+print(f"  +10 % grain energy : impulse {i_e/imp_full:6.3f}x, duration {t_e/t_full:6.3f}x")
+print(f"  +10 % burn rate    : impulse {i_r/imp_full:6.3f}x, duration {t_r/t_full:6.3f}x")
+check("more grain energy raises impulse at fixed duration",
+      i_e / imp_full > 1.05 and abs(t_e / t_full - 1.0) < 0.01)
+check("a faster-burning grain burns hotter and shorter at ~constant impulse",
+      t_r / t_full < 0.95 and abs(i_r / imp_full - 1.0) < 0.02,
+      f"duration {t_r/t_full:.3f}x, impulse {i_r/imp_full:.3f}x")
 
 print()
 print("=" * 72)
@@ -130,7 +137,7 @@ for st in range(L.N_STAGES):
           f"{xi:6.3f} {thr_max:8.1f}")
     check(f"stage {st}: motor produced thrust", thr_max > 50.0)
     check(f"stage {st}: reached the ground", h <= L.GATE_H)
-    check(f"stage {st}: consumed some propellant", xi > 0.05)
+    check(f"stage {st}: burn progressed", xi > 0.05)
     check(f"stage {st}: attitude stayed bounded", abs(th) < 90.0,
           f"theta_fin={th:.1f} deg")
 

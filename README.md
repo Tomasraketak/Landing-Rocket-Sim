@@ -41,24 +41,44 @@ fusion (baro + gyro + UWB + GPS + accel + LiDAR) on a second RP2350.
 
 ---
 
-## Headline result
+## Headline results
 
-Two changes to the attitude controller take the strict success rate from **91.8% to 100.0%**
-under the design dispersions, and from **14.5% to 92.3%** once realistic wind, nozzle
-misalignment and sensor noise are included.
+**Two findings, and the second is the more important one.**
+
+### The controller can be much better, cheaply
 
 | configuration | design dispersions | full dispersions |
 |---|---|---|
-| original control law | 91.79 % | 14.48 % |
-| **+ derivative from the gyro** (3 lines) | 99.23 % | 76.20 % |
-| **+ cascaded attitude/rate loop** | **100.00 %** | 91.85 % |
-| + corrected ignition pad, faster planner | 100.00 % | **92.28 %** |
+| original control law | 72.13 % | 8.21 % |
+| **+ derivative from the gyro** (3 lines) | 85.99 % | 71.36 % |
+| **+ cascaded attitude/rate loop** | **86.48 %** | **81.27 %** |
 
 The first change is nearly free and is the largest single win: the original computes its
 derivative term as `(theta_err - prev_err)/dt`, which differentiates a *noisy attitude
 estimate*. Under real sensor noise that saturates the servo and the vehicle tumbles
-(95th-percentile attitude error 79°). Taking the derivative from the gyro — the rate you
-already measure — fixes it.
+(95th-percentile attitude error 49°). Taking the derivative from the gyro — the rate you
+already measure — fixes it. The cascade then cuts p95 |vx| from 0.812 to **0.271 m/s** and
+p95 |θ| from 14.29° to **4.52°**.
+
+### But the envelope is impulse-limited, and no controller can fix that
+
+Modelling the solid motor's thrust-diverting clamp correctly (clamped momentum is *wasted*,
+and clamping cannot extend the ~1.7 s burn) exposes a hard feasibility limit:
+
+| entry vz₀ | strict success | p95 \|vz\| |
+|---|---|---|
+| −35 … −44 m/s | **100.0 %** | ~2.1 m/s |
+| −47 m/s | 99.3 % | 2.21 m/s |
+| −50 m/s | 90.0 % | 4.13 m/s |
+| −53 m/s | 76.0 % | 6.24 m/s |
+| −59 m/s | **42.7 %** | 11.03 m/s |
+
+Entry *horizontal* speed barely matters (83–88 % across 0–15 m/s). Usable Δv is 77.3 m/s
+against 62.3 m/s of speed at the burn altitude for vz₀ = −59 — and that margin is eaten by
+clamp waste (you must ignite high enough for a weak motor, then throw impulse away) plus
+cosine losses from tilting. **Cap the entry envelope at roughly |vz| ≤ 47–50 m/s**, or reduce
+entry speed, or fit a larger landing motor. Within that envelope the improved controller
+lands ~100 % of the time.
 
 Full numbers, confidence intervals and the four ideas that **measured worse** and were
 rejected: **[RESULTS.md](RESULTS.md)**.
@@ -203,7 +223,11 @@ dispersions) and **71.85%** (full dispersions).
   fixed.
 - **Servo backlash and transport delay** are not modelled (quantisation, rate and
   acceleration limits are).
-- At 100% success under the design profile, **uniform sampling can no longer measure
-  anything**. Estimating a 10⁻³ failure probability needs importance sampling toward the tails.
+- Within the feasible envelope the success rate saturates, so **uniform sampling can no longer
+  measure anything** there. Estimating a 10⁻³ failure probability needs importance sampling
+  toward the tails.
+- The impulse limit above |vz₀| ≈ 47-50 m/s is a **vehicle sizing** conclusion, not a control
+  one. It deserves a trade study (entry speed vs motor impulse vs clamp waste) that this
+  repository does not yet contain.
 - The wind is a disturbance to be rejected, not **estimated**. With UWB/GPS ground velocity
   and accelerometer specific force you could identify it directly and feed it forward.

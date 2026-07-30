@@ -5,8 +5,12 @@ reading alone. Line numbers refer to the original file as committed.
 
 The headline: **the equations of motion are sound and several things that are easy to get
 wrong are right.** The problems are concentrated in (a) an aero model that is internally
-inconsistent, (b) a motor model that does not conserve propellant, and (c) a Monte Carlo
-and grid search that are statistically weaker than their flight counts suggest.
+inconsistent, (b) a mass-flow term that follows clamped rather than raw thrust, and (c) a
+Monte Carlo and grid search that are statistically weaker than their flight counts suggest.
+
+The most consequential result is not a coding error at all. Modelling the solid motor's
+thrust-diverting clamp correctly reveals that **the entry envelope is impulse-limited above
+about |vz| = 47-50 m/s** — no guidance algorithm can recover those cases. See §4.1.
 
 ---
 
@@ -122,33 +126,65 @@ with bounded error and never diverges, confirming the polarity. Control authorit
 
 ---
 
-## 4. The motor model does not conserve propellant
+## 4. The motor model: mass flow should follow raw, not clamped, thrust
 
-`get_raw_thrust` indexes the curve by **wall-clock burn time** and returns 0 after 1.75 s,
-while mass is decremented as `thrust · MASS_FLOW_RATIO · dt`. Throttling down therefore
-saves propellant that can never be used — the motor still quits at 1.75 s.
+**Correction to an earlier version of this review.** I initially criticised the time-indexed
+thrust curve on the grounds that throttling discarded propellant. That criticism was wrong,
+and the original was right: the landing motor is a **solid** grain with a thrust-diverting
+clamp that splits exhaust symmetrically to both sides. So
 
-Measured propellant actually consumed in a nominal landing:
+- the grain burns on its own schedule and the clamp cannot slow it down — thrust really is a
+  function of **wall-clock burn time**, exactly as `get_raw_thrust` has it;
+- diverted momentum is genuinely **wasted**, so delivered impulse is *not* conserved under
+  throttling and partial waste is by design;
+- burn duration is a **hard constraint**: the whole landing must fit inside ~1.7 s and no
+  amount of clamping buys more time.
 
-| vx₀ | vz₀ | mean throttle | propellant used | of M_PROP | discarded |
-|---|---|---|---|---|---|
-| 0 | −35 | 0.762 | 0.1872 kg | 56.7 % | 0.1428 kg |
-| 6 | −41 | 0.793 | 0.2047 kg | 62.0 % | 0.1253 kg |
-| 9 | −47 | 0.820 | 0.2174 kg | 65.9 % | 0.1126 kg |
-| 15 | −59 | 0.870 | 0.2468 kg | 74.8 % | 0.0832 kg |
+There is a real defect here, but it is the opposite of what I claimed:
 
-So a typical burn throws away a quarter to a half of the grain. This both understates the
-vehicle's capability and **hides the real failure mode of a suicide burn: running dry before
-reaching zero velocity.** `MASS_FLOW_RATIO` implies ve = 875 m/s (Isp 89 s), which is
-black-powder-like rather than composite — internally consistent with the curve, but low.
+```
+L408:  current_mass -= actual_thrust * MASS_FLOW_RATIO * dt_phys
+```
 
-A physically consistent alternative for a throttleable engine is to index thrust by *burned
-propellant fraction* instead of time. Then total impulse is conserved exactly regardless of
-throttle history, part throttle extends the burn, and propellant exhaustion becomes a
-modelled failure. `lander_v2.py` does this; `tools/smoke_test.py` asserts the properties
-(impulse invariant to within 0.5%, k=0.5 burns 3.41 s vs 1.71 s at full throttle).
+`actual_thrust` is the **post-clamp** thrust, so clamping to 0.6 slows mass loss to 60% of
+the true rate. A solid grain regresses at full rate whatever the clamp is doing, so mass flow
+must follow the **raw** thrust. Measured effect: at a typical 0.8 mean clamp setting the
+original under-consumes ~0.07 kg, leaving the vehicle up to ~2% heavier than it should be
+through the burn. Modest and conservative in direction, but systematic.
 
----
+Also, and more importantly, **burn duration is never dispersed** (§5.1): the time axis is
+untouched, so every simulated motor burns for exactly 1.75 s. For a solid motor this is the
+dispersion most likely to bite in reality, because burn rate varies strongly with propellant
+temperature. A faster-burning grain delivers the same impulse in less time — a taller,
+narrower curve — and if the planner assumes 1.75 s it can plan a burn that runs out of motor
+before it runs out of velocity. `lander_v2.py` models this with two independent knobs, an
+impulse scale and a burn-rate scale.
+
+### 4.1 The envelope is impulse-limited, and this was hidden
+
+Modelling the clamp correctly exposes a hard feasibility limit that the propellant-conserving
+model concealed. Ideal Δv at full thrust is 94.5 m/s; gravity loss over the burn is 17.2 m/s;
+so usable Δv is **77.3 m/s** with *zero* clamp waste. Speed at a ~30 m ignition altitude is
+44.8 m/s for an entry vz of −35, but **62.3 m/s** for −59.
+
+Since the ignition altitude must be high enough that even a weak motor can arrest the
+descent, a nominal motor must then clamp — and every bit of clamping is lost impulse. Add
+cosine losses from tilting to null horizontal velocity and the margin at the top of the
+envelope disappears. Measured, with the best controller from this study:
+
+| entry vz | strict success | p95 \|vz\| | burnt out before touchdown |
+|---|---|---|---|
+| −35 … −44 m/s | 100.0 % | ~2.1 m/s | 50–67 % |
+| −47 m/s | 99.3 % | 2.21 m/s | 82 % |
+| −50 m/s | 90.0 % | 4.13 m/s | 87 % |
+| −53 m/s | 76.0 % | 6.24 m/s | 93 % |
+| −59 m/s | 42.7 % | 11.03 m/s | 99 % |
+
+Entry *horizontal* speed barely matters (83–88 % across the whole 0–15 m/s range). This is an
+**impulse deficit, not a control deficiency** — no guidance algorithm can fix it. The
+practical options are to cap the entry envelope at roughly |vz| ≤ 47–50 m/s, to reduce entry
+speed (lower deployment, more drag, a drogue), to fit a larger landing motor, or to reduce
+clamp waste by igniting later with tighter timing.
 
 ## 5. The Monte Carlo is weaker than 5400 flights suggests
 
