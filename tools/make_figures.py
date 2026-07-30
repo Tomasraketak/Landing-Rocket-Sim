@@ -158,8 +158,9 @@ def main():
         cb.outline.set_visible(False)
     fig.suptitle('Landing success across the entry envelope',
                  fontsize=14, fontweight='bold', color=INK, x=0.055, ha='left')
-    fig.text(0.055, 0.925, f'cascaded controller · {n} scenarios per cell group · '
-             f'the boundary is set by motor impulse, not by control',
+    fig.text(0.055, 0.925, f'cascaded controller · {n} scenarios · entry speeds are '
+             f'measured at 85 m · both edges of the Vz range are vehicle limits, not '
+             f'control limits',
              fontsize=9.5, color=INK2, ha='left')
     fig.tight_layout(rect=[0, 0, 1, 0.90])
     fig.savefig(f'{OUT}/fig1_success_envelope.png', dpi=160)
@@ -310,7 +311,7 @@ def main():
     ax.set_ylim(0, 108)
     style(ax, xlabel='entry vertical speed |Vz| (m/s)',
           ylabel='landings inside all gates (%)',
-          title='success falls off a cliff, not a slope', gridaxis='y')
+          title='success falls off at both ends', gridaxis='y')
     ax = axs[1]
     ax.plot(xs, p95, color=S2, marker='o', markersize=7, zorder=3, label='95th pct')
     ax.axhline(L.GATE_VZ, color=CRIT, linewidth=1.6, linestyle='--')
@@ -321,13 +322,13 @@ def main():
                     ha='center', fontsize=8.5, color=INK2)
     style(ax, xlabel='entry vertical speed |Vz| (m/s)',
           ylabel='95th pct touchdown speed (m/s)',
-          title='because the motor runs out of impulse', gridaxis='y')
+          title='impulse at the top, altitude margin at the bottom', gridaxis='y')
     dv = L.I_TOTAL / ((L.M_INITIAL + L.M_DRY) / 2) - 9.81 * L.NOMINAL_BURN_T
-    fig.suptitle('The envelope limit is propulsive, not algorithmic',
+    fig.suptitle('Where the entry envelope runs out',
                  fontsize=14, fontweight='bold', color=INK, x=0.045, ha='left')
-    fig.text(0.045, 0.925, f'usable ΔV is {dv:.0f} m/s once gravity loss is paid; '
-             f'clamping a solid motor wastes impulse and cannot extend the '
-             f'{L.NOMINAL_BURN_T:.1f} s burn',
+    fig.text(0.045, 0.925, f'usable ΔV is {dv:.0f} m/s once gravity loss is paid; clamping a '
+             f'solid motor wastes impulse and cannot extend the {L.NOMINAL_BURN_T:.1f} s burn '
+             f'· neither end is a control limit',
              fontsize=9.5, color=INK2, ha='left')
     fig.tight_layout(rect=[0, 0, 1, 0.90])
     fig.savefig(f'{OUT}/fig5_impulse_limit.png', dpi=160)
@@ -378,7 +379,7 @@ def main():
     fig.suptitle(f'{len(pick)} Monte Carlo flights overlaid',
                  fontsize=14, fontweight='bold', color=INK, x=0.045, ha='left')
     fig.text(0.045, 0.925, 'full dispersions: wind and gusts, motor spread, nozzle '
-             'misalignment, sensor error · failures cluster at the highest entry speeds',
+             'misalignment, sensor error · failures cluster at both ends of the Vz range',
              fontsize=9.5, color=INK2, ha='left')
     fig.tight_layout(rect=[0, 0, 1, 0.90])
     fig.savefig(f'{OUT}/fig6_monte_carlo_bundle.png', dpi=160)

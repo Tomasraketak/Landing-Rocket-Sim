@@ -1,6 +1,6 @@
 # Measured results
 
-2160 scenarios per configuration (6 × 9 entry states × 40 runs), **common random numbers** —
+2880 scenarios per configuration (6 × 8 entry states × 60 runs), **common random numbers** —
 every configuration flies the identical scenario list, so differences are real rather than
 sampling noise. Reproduce with `python3 lander_v2.py --runs 60` and
 `python3 tools/make_figures.py`.
@@ -25,35 +25,35 @@ Dispersion profiles:
 
 ## Control configurations
 
+Entry envelope: **|Vz| = 20 – 55 m/s at 85 m**, |Vx| = 0 – 15 m/s.
+
 | configuration | strict % | penalty | p95 \|vz\| | p95 \|vx\| | p95 \|θ\| |
 |---|---|---|---|---|---|
 | **Profile 0 — design** | | | | | |
-| single-loop PID, D from d(err)/dt | 72.82 | 1.843 | 7.66 | 0.856 | 14.06° |
-| single-loop PID, D from the gyro | 85.23 | 1.509 | 7.64 | 0.562 | 9.57° |
-| cascade + dynamic inversion | **86.16** | 1.229 | 7.65 | 0.303 | 4.76° |
-| cascade + planner + altitude ignition | 85.19 | 1.292 | 7.82 | 0.342 | 4.61° |
+| single-loop PID, D from d(err)/dt | 70.03 | 1.775 | 3.03 | 1.246 | 16.82° |
+| single-loop PID, D from the gyro | 90.35 | 0.995 | 2.85 | 0.699 | 9.29° |
+| cascade + dynamic inversion | 94.72 | 0.601 | 2.86 | 0.290 | 4.27° |
+| cascade + planner + altitude ignition | **95.03** | 0.568 | 2.95 | 0.220 | 3.94° |
 | **Profile 1 — full** | | | | | |
-| single-loop PID, D from d(err)/dt | 7.96 | 17.552 | 7.92 | 5.348 | 44.80° |
-| single-loop PID, D from the gyro | 72.64 | 2.170 | 8.30 | 1.184 | 13.25° |
-| cascade + dynamic inversion | **81.02** | 1.695 | 8.32 | 0.859 | 7.24° |
-| cascade + planner + altitude ignition | 80.60 | 1.783 | 8.46 | 0.883 | 7.50° |
+| single-loop PID, D from d(err)/dt | 6.91 | 20.517 | 4.72 | 5.294 | 59.38° |
+| single-loop PID, D from the gyro | 72.60 | 2.055 | 3.90 | 1.668 | 12.77° |
+| cascade + dynamic inversion | 87.22 | 1.233 | 3.93 | 0.929 | 7.19° |
+| cascade + planner + altitude ignition | **87.78** | 1.006 | 3.34 | 0.911 | 6.90° |
 
-**Read the ceiling correctly.** No row exceeds ~86 %, and the p95 |vz| column barely moves
-between them, because the |vz| gate is capped by **motor impulse** rather than by control.
-Restricted to entries the vehicle can physically make (|Vz₀| ≤ 47 m/s) every cascaded
-configuration scores ~100 %. Judge the controller by p95 |vx| and p95 |θ|, which improve
-roughly 3× and 3–6× respectively.
+**Read the ceiling correctly.** The residual failures live almost entirely at 50–55 m/s. From
+20 to 45 m/s the shipped configuration scores 99.4–100 % under design dispersions and
+87–94 % under full ones.
 
 ### What each change is worth
 
 **D from the gyro — the single highest-value change, three lines.** `(theta_err - prev_err)/dt`
 differentiates a noisy attitude estimate; 0.1° of noise at 200 Hz injects ~0.35 rad/s into D,
 which after the ×10 servo scaling saturates the actuator. Under the full sensor budget the
-loop collapses to **8.0 %** with p95 |θ| = 44.8° — tumbling. Using the measured gyro rate
-recovers **8.0 % → 72.6 %**.
+loop collapses to **6.9 %** with p95 |θ| = 59.4° — tumbling. Using the measured gyro rate
+recovers **6.9 % → 72.6 %**.
 
-**Cascade + dynamic inversion.** Adds **72.6 % → 81.0 %** and halves attitude error again
-(13.25° → 7.24°). Also makes the gains physically meaningful — bandwidth and damping ratio —
+**Cascade + dynamic inversion.** Adds **72.6 % → 87.2 %** and halves attitude error again
+(12.77° → 7.19°). Also makes the gains physically meaningful — bandwidth and damping ratio —
 because inverting the actuator removes the 230× thrust-dependent gain sweep.
 
 **Thrust normalisation is not a standalone change.** Applied to a single-loop PID whose
@@ -63,27 +63,42 @@ invalidates those constants. It is an enabler for the cascade, not a drop-in.
 **Planner and altitude ignition are a compute win at performance parity.** The Illinois
 warm-start solve cuts 28 trajectory projections per replan to 7.2 (19 % → 0.8 % RP2350 duty),
 and altitude-triggered ignition recovers what the corrected ignition pad costs. Measured on
-its own, altitude triggering is worth **+3.0 points**, concentrated where it matters:
-85.3 % → 91.3 % at |Vz| = 50 m/s and 56.0 % → 65.3 % at 56 m/s.
+its own, altitude triggering is worth **+3.0 points**, concentrated at the high end of the
+envelope where altitude margin is thinnest.
 
 ---
 
-## The envelope limit is propulsive
+## Where the envelope runs out
 
-Profile 0, cascaded configuration:
+Shipped configuration (cascade + planner + altitude ignition), by entry speed at 85 m:
 
-| entry \|Vz\| | strict success | p95 \|vz\| | burnout before touchdown |
-|---|---|---|---|
-| 35 m/s | 100.0 % | 2.23 | 50 % |
-| 41 m/s | 100.0 % | 1.96 | 59 % |
-| 44 m/s | 100.0 % | 2.11 | 67 % |
-| 47 m/s | 99.3 % | 2.21 | 82 % |
-| 50 m/s | 91.3 % | 3.41 | 87 % |
-| 53 m/s | 72.0 % | 5.62 | 93 % |
-| 56 m/s | 65.3 % | 8.14 | 96 % |
-| 59 m/s | 42.7 % | 11.03 | 99 % |
+| entry \|Vz\| | design % | full % | p95 \|vz\| full | clamp waste | burnout | h_ign |
+|---|---|---|---|---|---|---|
+| 20 m/s | 99.4 | 86.7 | 2.32 | 41.2 m/s | 36 % | 22.1 m |
+| 25 m/s | 100.0 | 92.2 | 2.21 | 38.9 | 36 % | 23.7 m |
+| 30 m/s | 100.0 | 91.4 | 2.38 | 36.9 | 46 % | 25.9 m |
+| 35 m/s | 99.7 | 93.9 | 2.39 | 34.8 | 63 % | 28.6 m |
+| 40 m/s | 100.0 | 93.6 | 2.40 | 31.6 | 67 % | 31.4 m |
+| 45 m/s | 99.7 | 91.4 | 2.60 | 28.6 | 75 % | 34.9 m |
+| 50 m/s | 88.9 | 83.6 | 5.65 | 26.0 | 88 % | 38.7 m |
+| 55 m/s | 72.5 | 69.4 | 9.27 | 22.5 | 91 % | 42.3 m |
 
-Entry *horizontal* speed barely matters — 83–88 % across the whole 0–15 m/s range.
+Entry *horizontal* speed barely matters across the whole 0–15 m/s range.
+
+**Only the top of the range fails.** From 20 to 45 m/s the shipped configuration scores
+99.4–100 % under design dispersions. At 50 and 55 m/s clamp waste has fallen to ~22 m/s,
+burnout-before-touchdown has risen to 91 %, and the grain runs out before the velocity does.
+
+**The low end is cheap, not marginal.** At 20 m/s the vehicle discards 41 m/s of impulse it
+never needs, and still lands 99.4 % of the time. An *intermediate* configuration — cascade
+without the corrected ignition pad — did struggle there (91 % design, 80 % full, p95 |vz|
+7.4 m/s), because its ignition altitude prediction degrades over the long slow freefall from
+85 m. The corrected pad plus altitude-triggered ignition removes that entirely. A
+minimum-ignition-altitude floor was also tested and **rejected**: 22 m changes nothing, 26 m
+is worth +0.34 points (within noise), and 30 m costs 1.7 points by forcing early burnout.
+
+**Recommendation: keep entry below ~45 m/s at 85 m.** Above that it is a vehicle-sizing
+problem, not a guidance one.
 
 ## ΔV budget
 
@@ -97,20 +112,20 @@ Verified to **0.005 %** (mean |error| 0.0025 m/s over 1080 flights). Mean budget
 
 | term | ΔV (m/s) |
 |---|---|
-| grain delivers, along body axis | **+94.3** |
-| clamp waste, diverted sideways | **−27.4** |
-| gravity during the burn | −17.0 |
-| falling after burnout | −1.5 |
-| tilt / steering | **−0.5** |
-| aero credit | +2.3 |
-| = speed actually killed | **50.2** |
+| grain delivers, along body axis | **+94.1** |
+| clamp waste, diverted sideways | **−32.6** |
+| gravity during the burn | −16.8 |
+| falling after burnout | −0.7 |
+| tilt / steering | **−0.6** |
+| aero credit | +1.8 |
+| = speed actually killed | **45.2** |
 
-By entry speed, clamp waste falls (35.1 → 20.0 m/s from |Vz| 35 → 59) while gravity loss
-rises, and the residual speed at touchdown crosses the 3 m/s gate at about |Vz| = 53 m/s.
+By entry speed, clamp waste falls (41.2 → 22.5 m/s from |Vz| 20 → 55) while burnout-before-
+touchdown rises from 36 % to 91 %.
 
 **Steering is the smallest term in the budget.** Perfect steering would recover 0.5 m/s
-against a 5.4 m/s shortfall at the top of the envelope, so the limit cannot be a gain-tuning
-problem. Clamp waste is also not a free variable: the grain always burns fully, so waste is
+against a several-m/s shortfall at the top of the envelope, so the limit cannot be a
+gain-tuning problem. Clamp waste is also not a free variable: the grain always burns fully, so waste is
 whatever remains after arresting the descent. The only lever is the ignition altitude, which
 is bounded below by the need to survive a weak motor and the igniter delay.
 

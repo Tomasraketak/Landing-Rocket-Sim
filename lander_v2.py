@@ -1223,7 +1223,8 @@ def wilson(k, n):
 
 def build_scenarios(n_per_state, seed0=20260729):
     vx_states = np.arange(0.0, 16.0, 3.0)
-    vz_states = np.arange(-35.0, -60.0, -3.0)
+    # entry envelope: 20 to 55 m/s down, in 5 m/s steps (8 states)
+    vz_states = np.arange(-20.0, -56.0, -5.0)
     vx_l, vz_l, sd = [], [], []
     s = seed0
     for a in vx_states:

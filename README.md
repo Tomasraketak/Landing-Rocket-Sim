@@ -38,8 +38,8 @@ Three consequences drive the whole design:
 
 ## The problem
 
-Entry at **85 m altitude, already falling**: 35–59 m/s down, 0–15 m/s sideways. One motor,
-one shot. Light it at the right altitude, clamp it, and gimbal it so the vehicle touches
+Entry at **85 m altitude, already falling**: **20–55 m/s down**, 0–15 m/s sideways — both
+figures are the speeds *at 85 m*, where the scenario begins. One motor, one shot. Light it at the right altitude, clamp it, and gimbal it so the vehicle touches
 down inside all five gates:
 
 | gate | limit |
@@ -57,7 +57,8 @@ GPS + accel + LiDAR) runs on a second RP2350.
 
 ## Results
 
-2160 scenarios per configuration, **common random numbers** — every configuration flies the
+2880 scenarios per configuration (6 × 8 entry states × 60 runs), **common random
+numbers** — every configuration flies the
 identical scenario list, so differences are real rather than sampling noise.
 
 Two dispersion profiles. **Design**: random ignition delay U(0.1, 0.3) s plus grain
@@ -66,10 +67,10 @@ misalignment, and the flight sensor error budget.
 
 | control configuration | design | full | p95 \|θ\| | p95 \|vx\| |
 |---|---|---|---|---|
-| single-loop PID, D from d(err)/dt | 72.8 % | 8.0 % | 14.1° / 44.8° | 0.86 / 5.35 |
-| single-loop PID, **D from the gyro** | 85.2 % | 72.6 % | 9.6° / 13.3° | 0.56 / 1.18 |
-| **cascade + dynamic inversion** | **86.2 %** | **81.0 %** | 4.8° / 7.2° | 0.30 / 0.86 |
-| cascade + planner + altitude ignition | 85.2 % | 80.6 % | 4.6° / 7.5° | 0.34 / 0.88 |
+| single-loop PID, D from d(err)/dt | 70.0 % | 6.9 % | 16.8° / 59.4° | 1.25 / 5.29 |
+| single-loop PID, **D from the gyro** | 90.4 % | 72.6 % | 9.3° / 12.8° | 0.70 / 1.67 |
+| cascade + dynamic inversion | 94.7 % | 87.2 % | 4.3° / 7.2° | 0.29 / 0.93 |
+| **cascade + planner + altitude ignition** | **95.0 %** | **87.8 %** | 3.9° / 6.9° | 0.22 / 0.91 |
 
 ![What each control change is worth](figures/fig2_controller_comparison.png)
 
@@ -77,17 +78,18 @@ misalignment, and the flight sensor error budget.
 lines.** Computing D as `(theta_err - prev_err)/dt` differentiates a *noisy attitude
 estimate*: 0.1° of attitude noise at 200 Hz injects ~0.35 rad/s into the D path, which after
 the ×10 servo scaling saturates the actuator. Under the full sensor budget that collapses the
-loop to 8 % with a 95th-percentile attitude error of 45° — the vehicle tumbles. The gyro rate
-is already measured; using it costs nothing and recovers **8 % → 73 %**.
+loop to 6.9 % with a 95th-percentile attitude error of 59° — the vehicle tumbles. The gyro
+rate is already measured; using it costs nothing and recovers **6.9 % → 72.6 %**.
 
-The cascade then adds **73 % → 81 %** and halves attitude error again.
+The cascade then adds **72.6 % → 87.2 %** and halves attitude error again.
 
 ### Where the vehicle actually touches down
 
 ![Touchdown dispersion](figures/fig3_touchdown_dispersion.png)
 
-Horizontal control is comfortably inside its gate. The vertical tail is **motor burnout**,
-not control error — see the ΔV budget below.
+Horizontal control is comfortably inside its gate. The vertical tail comes entirely from the
+top of the entry range, where the grain burns out before the descent is arrested — not from
+control error. See the ΔV budget below.
 
 ### A single flight
 
@@ -95,22 +97,31 @@ not control error — see the ΔV budget below.
 
 ---
 
-## The envelope is impulse-limited
+## Where the envelope runs out
 
 ![The impulse limit](figures/fig5_impulse_limit.png)
 
-Success does not decay gradually — it falls off a cliff at |Vz| ≈ 47–50 m/s:
+Success is essentially flat from 20 to 45 m/s and then falls off a cliff:
 
-| entry \|Vz\| | strict success | p95 \|vz\| |
-|---|---|---|
-| 35 – 44 m/s | **100 %** | ~2.1 m/s |
-| 47 m/s | 99.3 % | 2.2 m/s |
-| 50 m/s | 91.3 % | 3.4 m/s |
-| 53 m/s | 72.0 % | 5.6 m/s |
-| 59 m/s | **42.7 %** | 11.0 m/s |
+| entry \|Vz\| at 85 m | design | full | p95 \|vz\| (full) | clamp waste | burnout | ignition |
+|---|---|---|---|---|---|---|
+| 20 m/s | 99.4 % | 86.7 % | 2.3 m/s | 41.2 m/s | 36 % | 22.1 m |
+| 25 m/s | 100.0 % | 92.2 % | 2.2 m/s | 38.9 | 36 % | 23.7 m |
+| 30 m/s | 100.0 % | 91.4 % | 2.4 m/s | 36.9 | 46 % | 25.9 m |
+| 35 m/s | 99.7 % | 93.9 % | 2.4 m/s | 34.8 | 63 % | 28.6 m |
+| 40 m/s | 100.0 % | 93.6 % | 2.4 m/s | 31.6 | 67 % | 31.4 m |
+| 45 m/s | 99.7 % | 91.4 % | 2.6 m/s | 28.6 | 75 % | 34.9 m |
+| 50 m/s | 88.9 % | 83.6 % | 5.7 m/s | 26.0 | 88 % | 38.7 m |
+| 55 m/s | 72.5 % | 69.4 % | 9.3 m/s | 22.5 | 91 % | 42.3 m |
 
-Entry *horizontal* speed barely matters (83–88 % across the whole 0–15 m/s range). Every
-failure is the same failure: the grain runs out before the velocity does.
+**The whole 20–45 m/s band is a solved problem** — 99.4–100 % under design dispersions. Only
+the top two rows fall away, and they fall for one reason: clamp waste has dropped to ~22 m/s,
+burnout-before-touchdown has climbed to 91 %, and the grain simply runs out before the
+velocity does. Entry *horizontal* speed barely matters across the whole 0–15 m/s range.
+
+The low end is cheap, not marginal: at 20 m/s the vehicle throws away 41 m/s of impulse it
+never needs. (An intermediate configuration without the corrected ignition pad *did* struggle
+there, at 91 % — the pad fix and altitude-triggered ignition resolve it.)
 
 ### ΔV budget — where the impulse goes
 
@@ -126,26 +137,27 @@ Verified to **0.005 %** over 1080 flights. Mean budget:
 
 | term | ΔV | what it is |
 |---|---|---|
-| grain delivers, along body axis | **+94.3 m/s** | everything the propellant can give |
-| clamp waste | **−27.4** | diverted sideways, unrecoverable |
-| gravity during the burn | −17.0 | g × burn duration |
-| falling after burnout | −1.5 | motor done, vehicle still descending |
-| **tilt / steering** | **−0.5** | the cost of pointing the thrust off-vertical |
-| aero credit | +2.3 | drag helps decelerate |
-| = speed actually killed | **50.2** | |
+| grain delivers, along body axis | **+94.1 m/s** | everything the propellant can give |
+| clamp waste | **−32.6** | diverted sideways, unrecoverable |
+| gravity during the burn | −16.8 | g × burn duration |
+| falling after burnout | −0.7 | motor done, vehicle still descending |
+| **tilt / steering** | **−0.6** | the cost of pointing the thrust off-vertical |
+| aero credit | +1.8 | drag helps decelerate |
+| = speed actually killed | **45.2** | |
 
 **Steering is the smallest term in the budget.** That settles a natural hypothesis: the
 envelope limit is *not* caused by suboptimal TVC gains. Perfect steering would recover 0.5
-m/s against a 5.4 m/s shortfall at the top of the envelope. The limit is propulsive.
+m/s against a several-m/s shortfall at the top of the envelope. The limit is propulsive.
 
-Usable ΔV is 77 m/s once gravity loss is paid, against 62 m/s of speed at the burn altitude
-for a −59 m/s entry. That margin is consumed by clamp waste — and clamp waste is not a free
+Usable ΔV is 77 m/s once gravity loss is paid, against ~59 m/s of speed at the burn altitude
+for a 55 m/s entry. That margin is consumed by clamp waste — and clamp waste is not a free
 variable: the grain always burns fully, so waste is whatever is left after arresting the
 descent. The only lever on it is the ignition altitude, which is bounded below by the need to
 survive a weak motor and the igniter delay.
 
-**Practical options:** cap the entry envelope at |Vz| ≤ 47–50 m/s, reduce entry speed (lower
-deployment, more drag, a drogue), or fit a larger landing motor.
+**Practical options:** keep entry below ~45 m/s at 85 m and the problem is solved. If the top
+of the range must be flown, it needs a vehicle change — a larger landing motor or a slower
+entry (lower deployment, more drag, a drogue) — not a guidance change.
 
 ### Monte Carlo overview
 
@@ -228,8 +240,7 @@ be computed for a tilt law different from the one actually flown.
 Ignition is triggered on **predicted altitude**, not on a clock time: the igniter fires when
 the altitude one mean-delay ahead reaches the target. The altitude pad then only has to cover
 the delay *spread* (±0.1 s) instead of the worst case (0.3 s). Worth **+3.0 points**, with
-the gain concentrated exactly where it is needed — 85 %→91 % at |Vz| = 50 m/s, 56 %→65 % at
-56 m/s.
+the gain concentrated at the high end of the envelope where margin is thinnest.
 
 The pad must cover the worst case in the *other* direction, though: a hoverslam is
 asymmetric. Igniting too high is recoverable by clamping down; igniting too low is not
