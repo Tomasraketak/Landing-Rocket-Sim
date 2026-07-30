@@ -257,7 +257,8 @@ def main():
     panels = [
         ('altitude (m)', [(m[:, 1], S1, 'altitude')]),
         ('speed (m/s)', [(m[:, 3], S1, 'vertical'), (m[:, 2], S2, 'horizontal')]),
-        ('attitude (deg)', [(m[:, 4], S1, 'actual'), (m[:, 5], S2, 'commanded')]),
+        ('attitude (deg)', [(m[:, 4], S1, 'actual'),
+                            (np.where(m[:, 8] > 1.0, m[:, 5], np.nan), S2, 'commanded')]),
         ('servo (deg)', [(m[:, 6], S1, 'servo command')]),
         ('thrust (N)', [(m[:, 8], S1, 'delivered thrust')]),
     ]
@@ -265,6 +266,9 @@ def main():
         for vals, col, lab in series:
             ax.plot(t, vals, color=col, label=lab)
         if t_ign is not None:
+            # shade the pre-ignition coast: with no thrust the gimbal produces no torque,
+            # so there is no attitude command to track and no authority to track it with
+            ax.axvspan(t[0], t_ign, color=MUTED, alpha=0.10, zorder=0)
             ax.axvline(t_ign, color=MUTED, linewidth=1.2, linestyle=':')
         style(ax, ylabel=ylab, gridaxis='both')
         ax.grid(alpha=0.7)
@@ -276,6 +280,8 @@ def main():
     axs[0].annotate('ignition', xy=(t_ign, m[:, 1].max() * 0.75),
                     xytext=(t_ign + 0.25, m[:, 1].max() * 0.9), fontsize=9,
                     color=INK, arrowprops=dict(arrowstyle='->', color=MUTED, lw=1.2))
+    axs[2].text(0.012, 0.06, 'shaded: motor off, no control authority',
+                transform=axs[2].transAxes, fontsize=8.5, color=INK2)
     axs[-1].set_xlabel('time from entry (s)')
     fig.suptitle('A single landing, entry to touchdown',
                  fontsize=14, fontweight='bold', color=INK, x=0.055, ha='left')
