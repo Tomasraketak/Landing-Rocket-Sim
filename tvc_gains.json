@@ -1,0 +1,67 @@
+{
+  "omega_n_base": 9.5,
+  "zeta": 0.9,
+  "ki_att": 0.0,
+  "wn_slope": 0.0,
+  "wn_ref_vz": 45.0,
+  "wn_min": 4.0,
+  "wn_max": 34.0,
+  "calibrated_against_profile": 1,
+  "scenarios_per_candidate": 864,
+  "table": [
+    {
+      "vz": 35.0,
+      "omega_n": 9.5,
+      "strict_pct": 89.58333333333334,
+      "p95_theta_deg": 8.629577120533106
+    },
+    {
+      "vz": 38.0,
+      "omega_n": 9.5,
+      "strict_pct": 92.70833333333334,
+      "p95_theta_deg": 7.525472114661115
+    },
+    {
+      "vz": 41.0,
+      "omega_n": 9.5,
+      "strict_pct": 89.58333333333334,
+      "p95_theta_deg": 8.206772694916598
+    },
+    {
+      "vz": 44.0,
+      "omega_n": 9.5,
+      "strict_pct": 90.625,
+      "p95_theta_deg": 8.435721265331328
+    },
+    {
+      "vz": 47.0,
+      "omega_n": 9.5,
+      "strict_pct": 88.54166666666666,
+      "p95_theta_deg": 6.854517918656969
+    },
+    {
+      "vz": 50.0,
+      "omega_n": 9.5,
+      "strict_pct": 84.375,
+      "p95_theta_deg": 5.239011739745032
+    },
+    {
+      "vz": 53.0,
+      "omega_n": 9.5,
+      "strict_pct": 64.58333333333334,
+      "p95_theta_deg": 8.682139254645623
+    },
+    {
+      "vz": 56.0,
+      "omega_n": 9.5,
+      "strict_pct": 64.58333333333334,
+      "p95_theta_deg": 9.10813202346958
+    },
+    {
+      "vz": 59.0,
+      "omega_n": 9.5,
+      "strict_pct": 47.91666666666667,
+      "p95_theta_deg": 11.245021512424536
+    }
+  ]
+}

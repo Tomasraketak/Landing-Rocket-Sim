@@ -130,7 +130,7 @@ print(f"  {'stage':>5} {'h_ign':>7} {'h_fin':>7} {'vz':>7} {'vx':>7} {'theta':>7
       f"{'omega':>8} {'xi':>6} {'thr_max':>8}")
 for st in range(L.N_STAGES):
     r = L.fly(st, 424242, 9.0, -47.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, True, tel)
-    (h, vx, vz, th, om, px, h_ign, h_cmd, xi, pout, landed, n) = r
+    (h, vx, vz, th, om, px, h_ign, h_cmd, xi, pout, landed, n) = r[:12]
     m = tel[:n]
     thr_max = m[:, 8].max() if n else 0.0
     print(f"  {st:5d} {h_ign:7.1f} {h:7.3f} {vz:7.2f} {vx:7.2f} {th:7.2f} {om:8.2f} "

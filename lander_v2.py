@@ -143,8 +143,12 @@ H_TERM = 3.00            # altitude at which the terminal law starts contributin
 A_TERM = 8.00            # comfortable deceleration setting the descent-rate profile
 KP_VZ = 3.00             # descent-rate tracking gain
 
-# Horizontal wind-trim integral gain (stage 4+)
+# Horizontal wind-trim integral gain (optional)
 KI_VX = 0.55
+
+# Attitude-bandwidth schedule (fitted by tools/precalibrate.py, applied pre-flight)
+WN_REF_VZ = 45.0         # entry speed the base bandwidth refers to [m/s]
+WN_MIN, WN_MAX = 4.0, 34.0
 A_TERM_MAX = 70.0        # cap on commanded specific force [m/s^2]
 
 # Landing gates
@@ -653,6 +657,9 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     att_err = math.radians(d_att * np.random.normal())   # bounded fused-attitude offset
     h_bias = d_hb * np.random.normal()
     ign_delay = IGN_DELAY_LO + (IGN_DELAY_HI - IGN_DELAY_LO) * np.random.random()
+    delay_mean = 0.5 * (IGN_DELAY_LO + IGN_DELAY_HI)
+    delay_half = 0.5 * (IGN_DELAY_HI - IGN_DELAY_LO)
+    ign_cmd_t = -1.0
     gust = 0.0
 
     robust_plan = stage >= 3
@@ -681,6 +688,11 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     # from 'restructure into a cascade', so the cascade's win is not measured against
     # a strawman that differentiates noisy attitude at 200 Hz.
     use_gyro_d = (opts & 32) != 0
+    # OPT_ALTIGN: fire the igniter when the PREDICTED altitude one mean-delay ahead
+    # reaches the target, instead of at a pre-computed clock time. The pad then only has
+    # to cover the delay SPREAD (+/-0.1 s) rather than the worst case (0.3 s), which is
+    # what forces the early clamping that wastes 20-35 m/s of grain impulse.
+    use_altign = (opts & 64) != 0
     use_cmdff = (opts & 1) != 0
     use_terminal = (opts & 2) != 0
     use_margin = (opts & 4) != 0
@@ -738,6 +750,17 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     n_tel = 0
     h_ign_actual = 0.0
     prop_out = False
+    # --- delta-V budget accumulators, all in m/s, integrated over the burn ---
+    # Exact identity (vertical channel):
+    #   dvz_achieved = dv_raw - dv_clamp - dv_tilt + dv_aero - dv_grav
+    # because  T*cos(th+d)/m = T_raw/m - (T_raw-T)/m - T*(1-cos(th+d))/m
+    dv_raw = 0.0        # everything the grain could deliver along the body axis
+    dv_clamp = 0.0      # thrown away sideways by the diverter clamp
+    dv_tilt = 0.0       # vertical component lost to tilting (steering cost)
+    dv_grav = 0.0       # gravity loss over the burn
+    dv_aero = 0.0       # aero vertical force: a CREDIT while descending
+    dv_coast = 0.0      # of dv_grav: the part accrued AFTER burnout (pure falling)
+    vz_ign = 0.0
     min_h = H_START
 
     while t_total < 14.0:
@@ -747,9 +770,20 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         wind = wind_mean + gust
 
         # ---------------- ignition ----------------
-        if (not engine_on) and t_total >= t_ign:
+        if use_altign and (not engine_on) and ign_cmd_t < 0.0 and step % CTRL_DIV == 0:
+            hq = (h + h_bias) if use_imu_thrust else h
+            vq = vz
+            # target altitude at the instant the motor actually lights
+            h_trig = h_min + abs(vq) * delay_half + 0.5 * G * delay_half * delay_half
+            if hq + vq * delay_mean <= h_trig:
+                ign_cmd_t = t_total
+        fire_t = (ign_cmd_t + ign_delay) if use_altign else t_ign
+        if use_altign and ign_cmd_t < 0.0:
+            fire_t = 1.0e9
+        if (not engine_on) and t_total >= fire_t:
             engine_on = True
             h_ign_actual = h
+            vz_ign = vz
             xi_plan_start = 0.0
             if use_posctl:
                 # commit the touchdown point we are already heading for; asking for a
@@ -1023,6 +1057,16 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         a_axial_meas = a_axial_true / mass + d_an * np.random.normal()
         a_axial_f += (a_axial_meas - a_axial_f) * 0.02
 
+        # ---------------- delta-V bookkeeping ----------------
+        if engine_on:
+            dv_raw += raw_thrust / mass * DT_PHYS
+            dv_clamp += (raw_thrust - thrust) / mass * DT_PHYS
+            dv_tilt += thrust * (1.0 - math.cos(theta + delta)) / mass * DT_PHYS
+            dv_grav += G * DT_PHYS
+            if xi >= 1.0:
+                dv_coast += G * DT_PHYS
+            dv_aero += f_az / mass * DT_PHYS
+
         # ---------------- integrate ----------------
         nh = h + vz * DT_PHYS
         if nh <= 0.0:
@@ -1089,7 +1133,8 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     landed = h <= GATE_H
     return (h, vx, vz, math.degrees(theta), math.degrees(omega), pos_x,
             h_ign_actual, h_cmd, xi, 1.0 if prop_out else 0.0,
-            1.0 if landed else 0.0, n_tel)
+            1.0 if landed else 0.0, n_tel,
+            dv_raw, dv_clamp, dv_tilt, dv_grav, dv_aero, vz_ign, dv_coast)
 
 
 # ======================================================================
@@ -1100,13 +1145,26 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
 # ======================================================================
 @njit(parallel=True, cache=True)
 def run_mc(stage, vx_arr, vz_arr, seeds, kp, ki, kd, omega_n, zeta, ki_att, opts,
-           ff_arm_scale, honest, profile, out):
+           ff_arm_scale, honest, profile, out, wn_slope=0.0):
+    """Fly the scenario list. `wn_slope` schedules the attitude bandwidth on entry speed:
+
+        omega_n(|vz0|) = omega_n + wn_slope * (|vz0| - WN_REF_VZ)
+
+    The entry state is known before the burn, so this is a PRE-FLIGHT lookup, not in-flight
+    adaptation: exactly what tools/precalibrate.py fits and writes to flash.
+    """
     n = seeds.shape[0]
     dummy = np.zeros((1, 12), dtype=np.float64)
     for i in prange(n):
-        (h, vx, vz, th, om, px, h_ign, h_cmd, xi, pout, landed, _) = fly(
+        wn_i = omega_n + wn_slope * (abs(vz_arr[i]) - WN_REF_VZ)
+        if wn_i < WN_MIN:
+            wn_i = WN_MIN
+        if wn_i > WN_MAX:
+            wn_i = WN_MAX
+        (h, vx, vz, th, om, px, h_ign, h_cmd, xi, pout, landed, _,
+         dv_raw, dv_clamp, dv_tilt, dv_grav, dv_aero, vz_ign, dv_coast) = fly(
             stage, seeds[i], vx_arr[i], vz_arr[i], kp, ki, kd,
-            omega_n, zeta, ki_att, opts, ff_arm_scale, honest, profile, False, dummy)
+            wn_i, zeta, ki_att, opts, ff_arm_scale, honest, profile, False, dummy)
         out[i, 0] = h
         out[i, 1] = vx
         out[i, 2] = vz
@@ -1118,6 +1176,13 @@ def run_mc(stage, vx_arr, vz_arr, seeds, kp, ki, kd, omega_n, zeta, ki_att, opts
         out[i, 8] = xi
         out[i, 9] = pout
         out[i, 10] = landed
+        out[i, 11] = dv_raw
+        out[i, 12] = dv_clamp
+        out[i, 13] = dv_tilt
+        out[i, 14] = dv_grav
+        out[i, 15] = dv_aero
+        out[i, 16] = vz_ign
+        out[i, 17] = dv_coast
 
 
 def score(out):
@@ -1182,6 +1247,7 @@ N_STAGES = len(STAGE_NAMES)
 
 OPT_CMDFF, OPT_TERMINAL, OPT_MARGIN, OPT_POSCTL, OPT_WINDTRIM = 1, 2, 4, 8, 16
 OPT_GYROD = 32
+OPT_ALTIGN = 64
 
 
 def tune_cascade(vx_a, vz_a, seeds, kp, ki, kd, profile):
@@ -1195,7 +1261,7 @@ def tune_cascade(vx_a, vz_a, seeds, kp, ki, kd, profile):
     gradient information.
     """
     best = None
-    out = np.zeros((seeds.shape[0], 11))
+    out = np.zeros((seeds.shape[0], 18))
     print("  omega_n  zeta  ki_att |  strict%   penalty")
     for wn in (6.0, 9.0, 12.0, 16.0, 22.0):
         for z in (0.7, 1.0, 1.4):
@@ -1213,7 +1279,7 @@ def tune_cascade(vx_a, vz_a, seeds, kp, ki, kd, profile):
 def report(tag, vx_a, vz_a, seeds, kp, ki, kd, omega_n, zeta, ki_att, profile):
     """Run the whole ladder under one dispersion profile and print the table."""
     n = len(seeds)
-    out = np.zeros((n, 11))
+    out = np.zeros((n, 18))
     print(f"\n{'='*100}")
     print(f"DISPERSION PROFILE {profile}: {PROFILE_NAMES[profile]}")
     print(f"{'='*100}")
@@ -1308,7 +1374,7 @@ def main():
 
     print("\ncompiling...", flush=True)
     t0 = time.time()
-    tmp = np.zeros((4, 11))
+    tmp = np.zeros((4, 18))
     for st in (0, N_STAGES - 1):
         run_mc(st, vx_a[:4], vz_a[:4], seeds[:4], kp, ki, kd, omega_n, zeta, ki_att,
                15, 1.0, True, 1, tmp)
