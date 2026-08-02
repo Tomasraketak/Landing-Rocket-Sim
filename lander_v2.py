@@ -151,9 +151,14 @@ WN_REF_VZ = 45.0         # entry speed the base bandwidth refers to [m/s]
 WN_MIN, WN_MAX = 4.0, 34.0
 A_TERM_MAX = 70.0        # cap on commanded specific force [m/s^2]
 
+# Result array widths. `out` is one row per flight, `telem` one row per recorded
+# sample; both grew when the second horizontal axis arrived.
+N_OUT = 20
+N_TELEM = 16
+
 # Landing gates
 GATE_VZ = 3.00
-GATE_VX = 0.75
+GATE_VH = 0.75
 GATE_TH = 10.0
 GATE_OMEGA = 60.0        # deg/s, added: a vehicle may not be tumbling at touchdown
 GATE_H = 0.25            # added: it must actually be ON THE GROUND
@@ -254,7 +259,21 @@ def clampf(v, lo, hi):
 # (b) optional position control, which is a new capability rather than a fix.
 # ======================================================================
 @njit(cache=True, inline='always')
-def guidance_tilt(h, vx, vz, mass, cd, dragcomp, pos_ctl, dx, ax_bias):
+def guidance_dir(h, vx, vy, vz, mass, cd, dragcomp, pos_ctl, dx, dy,
+                 ax_bias, ay_bias):
+    """Commanded thrust direction as a UNIT VECTOR (ux, uy, uz), plus t_go.
+
+    Carrying a direction instead of a pair of Euler angles is what makes this law
+    identical in 2-D and 3-D: the two horizontal channels enter symmetrically, there
+    is no angle to wrap and no gimbal lock. The planar case is recovered exactly by
+    passing vy = dy = ay_bias = 0, which is how the planner's projection uses it and
+    how the 2-D results are reproduced.
+
+    With the yaw axis held at zero the horizontal channels are independent through
+    the law itself. They couple only through |v| in the drag terms and through the
+    tilt limit, which is applied to the horizontal MAGNITUDE -- a cone about the
+    vertical, so the limit is the same in every azimuth rather than a square.
+    """
     svz = abs(vz) if abs(vz) > 0.5 else 0.5
     hh = h if h > 0.1 else 0.1
     t_go = 2.0 * hh / svz
@@ -264,24 +283,73 @@ def guidance_tilt(h, vx, vz, mass, cd, dragcomp, pos_ctl, dx, ax_bias):
     if pos_ctl:
         # classic ZEM/ZEV for terminal position + velocity: a = -6dx/tgo^2 - 4dv/tgo
         req_ax = -6.0 * dx / (t_go * t_go) - 4.0 * vx / t_go
+        req_ay = -6.0 * dy / (t_go * t_go) - 4.0 * vy / t_go
     else:
         req_ax = -vx / t_go
-    # steady-state trim (wind). The pure ZEV term vanishes as vx -> 0, so it cannot hold
-    # a tilt against a persistent aero side force: in a steady wind the vehicle drifts
-    # downwind and parks on a standing |vx| error. An integral of vx supplies exactly the
-    # standing tilt needed. This is the single biggest lever on the |vx| gate.
+        req_ay = -vy / t_go
+    # steady-state trim (wind). The pure ZEV term vanishes as v_h -> 0, so it cannot
+    # hold a tilt against a persistent aero side force: in a steady wind the vehicle
+    # drifts downwind and parks on a standing horizontal-velocity error. An integral
+    # of that velocity supplies the standing tilt needed.
     req_ax += ax_bias
+    req_ay += ay_bias
     req_az = abs(vz) / t_go + G
 
     if dragcomp:
-        v = math.sqrt(vx * vx + vz * vz)
+        v = math.sqrt(vx * vx + vy * vy + vz * vz)
         if v > 0.01:
             df = 0.5 * RHO * AREA * cd * v * v
             req_ax += df * vx / v / mass      # drag already fights vx: ask thrust for less
+            req_ay += df * vy / v / mass
             req_az += df * vz / v / mass      # vz < 0 while descending -> lowers demand
 
+    if req_az < 0.1:
+        req_az = 0.1
     max_tilt = math.radians(clampf(h * 3.0 + 5.0, 0.0, 45.0))
-    return clampf(math.atan2(req_ax, req_az), -max_tilt, max_tilt), t_go
+    tmax = math.tan(max_tilt)
+    rh = math.sqrt(req_ax * req_ax + req_ay * req_ay)
+    if rh > tmax * req_az and rh > 1e-12:
+        s = tmax * req_az / rh
+        req_ax *= s
+        req_ay *= s
+    n = math.sqrt(req_ax * req_ax + req_ay * req_ay + req_az * req_az)
+    return req_ax / n, req_ay / n, req_az / n, t_go
+
+
+# ======================================================================
+# --- BODY FRAME -------------------------------------------------------
+# Attitude is carried as the body-axis unit vector b (the direction thrust pushes),
+# never as Euler angles. With the yaw axis pinned at zero the vehicle has exactly two
+# rotational degrees of freedom, and b captures both of them without a singularity.
+#
+# The no-roll constraint is EXACT here, not an approximation: every torque in this
+# model (gimbal, aero normal force, aero damping) is perpendicular to b, so
+#     d(omega . b)/dt = (tau/I) . b + omega . (omega x b) = 0,
+# and a body that starts with no roll rate keeps none. That is what lets a two-axis
+# gimbal control the full attitude.
+# ======================================================================
+@njit(cache=True, inline='always')
+def gimbal_basis(bx, by, bz):
+    """Orthonormal basis (u1, u2) of the plane perpendicular to the body axis.
+
+    u1 is the perpendicular direction whose azimuth is +x and u2 completes the frame
+    right-handed, so with yaw fixed these are the axes the two gimbal servos act in.
+    At zero tilt u1 = x and u2 = y; for a tilt purely in x it reduces exactly to the
+    planar case, which is what makes the 2-D results reproducible by zeroing one
+    channel.
+    """
+    ax = 1.0 - bx * bx
+    ay = -bx * by
+    az = -bx * bz
+    n = math.sqrt(ax * ax + ay * ay + az * az)
+    if n < 1e-6:                      # body axis along +-x: use the y projection
+        ax, ay, az = -by * bx, 1.0 - by * by, -by * bz
+        n = math.sqrt(ax * ax + ay * ay + az * az)
+    u1x, u1y, u1z = ax / n, ay / n, az / n
+    return (u1x, u1y, u1z,
+            by * u1z - bz * u1y,      # u2 = b x u1
+            bz * u1x - bx * u1z,
+            bx * u1y - by * u1x)
 
 
 # ======================================================================
@@ -361,6 +429,19 @@ def k_from_plan(xi, k_param, xi_start):
 
 # ======================================================================
 # --- TRAJECTORY PROJECTION (planner's internal model) -----------------
+#
+# THE PROJECTION STAYS PLANAR EVEN THOUGH THE VEHICLE FLIES IN 3-D, and that is a
+# result rather than a shortcut. Both horizontal accelerations the projection applies
+# -- the ZEV term -v_h/t_go and drag -- are anti-parallel to the horizontal velocity,
+# so its DIRECTION never changes along a projected trajectory. The whole problem
+# therefore lives in the vertical plane containing the current horizontal velocity,
+# and `vx0` below is the horizontal SPEED in that plane.
+#
+# This matters for the flight computer: adding the second TVC axis does not add a
+# single arithmetic operation to the planner, which is the expensive part.
+# (The one exception is ZEM/ZEV position control, where the divert direction and the
+# velocity direction differ; it is off by default and documented at its call site.)
+#
 # Returns a SIGNED, CONTINUOUS, MONOTONE-IN-p miss measure:
 #    > 0 : arrested the descent this many metres ABOVE the pad
 #    < 0 : reached the pad still moving, expressed as the extra altitude that
@@ -412,10 +493,11 @@ def project_miss(h0, vx0, vz0, xi0, mass0, act_k0, k_param, xi_start,
             ddz = -drag * vz / v_rel
 
         # exactly the tilt law the vehicle will fly (shared function, no duplicate copy)
-        th, _tg = guidance_tilt(h, vx, vz, mass, cd, dragcomp, pos_ctl, dx, ax_bias)
+        ux, _uy, uz, _tg = guidance_dir(h, vx, 0.0, vz, mass, cd, dragcomp,
+                                        pos_ctl, dx, 0.0, ax_bias, 0.0)
 
-        ax = (thrust * math.sin(th) + ddx) / mass
-        az = (thrust * math.cos(th) + ddz) / mass - G
+        ax = (thrust * ux + ddx) / mass
+        az = (thrust * uz + ddz) / mass - G
 
         nvz = vz + az * dt
         nh = h + vz * dt
@@ -618,8 +700,18 @@ def find_ignition(vx0, vz0, cd, delay_est, robust, dragcomp, terminal):
 # it is measured separately rather than folded into the headline number.
 # ======================================================================
 @njit(cache=True)
-def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
+def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         ff_arm_scale, honest, profile, record, telem):
+    """Fly one 3-D scenario.
+
+    `vh0` is the horizontal SPEED at H_START; its azimuth is drawn per flight, as is
+    the wind's, so the Monte Carlo covers relative geometries rather than one plane.
+
+    Attitude is the body-axis unit vector b, angular velocity the vector w. The yaw
+    axis is held at zero, which here is exact rather than assumed: every torque in
+    this model is perpendicular to b, so a vehicle that starts with no roll rate
+    never acquires one. Two gimbal axes are then enough to control the attitude.
+    """
     np.random.seed(seed)
 
     # ---- draw the dispersions (identical for every stage at a given seed) ----
@@ -650,17 +742,31 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     cd = CD_AXIAL * (1.0 + d_cd * np.random.normal())
     if cd < 0.3:
         cd = 0.3
-    noz_bias = math.radians(d_noz * np.random.normal())
-    wind_mean = d_wind * np.random.normal()
-    gyro_bias = math.radians(d_gyb * np.random.normal())
-    align_err = math.radians(d_align * np.random.normal())
-    att_err = math.radians(d_att * np.random.normal())   # bounded fused-attitude offset
+    # --- 3-D geometry draws ---
+    # Every quantity that was a scalar in the plane is now a horizontal VECTOR. Each
+    # gets its per-axis sigma divided by sqrt(2), so the total magnitude keeps the
+    # variance the planar model specified: the move to 3-D adds a degree of freedom,
+    # it does not quietly double the disturbance.
+    R2 = 0.7071067811865476
+    ent_az = 2.0 * math.pi * np.random.random()     # azimuth of the entry velocity
+    wind_az = 2.0 * math.pi * np.random.random()    # azimuth of the steady wind
+    noz_b1 = math.radians(d_noz * R2 * np.random.normal())
+    noz_b2 = math.radians(d_noz * R2 * np.random.normal())
+    wind_mag = d_wind * np.random.normal()
+    wind_mx = wind_mag * math.cos(wind_az)
+    wind_my = wind_mag * math.sin(wind_az)
+    gyro_b1 = math.radians(d_gyb * R2 * np.random.normal())
+    gyro_b2 = math.radians(d_gyb * R2 * np.random.normal())
+    align_1 = math.radians(d_align * R2 * np.random.normal())
+    align_2 = math.radians(d_align * R2 * np.random.normal())
+    att_e1 = math.radians(d_att * R2 * np.random.normal())   # bounded fused-attitude
+    att_e2 = math.radians(d_att * R2 * np.random.normal())   # offset, 2 components
     h_bias = d_hb * np.random.normal()
     ign_delay = IGN_DELAY_LO + (IGN_DELAY_HI - IGN_DELAY_LO) * np.random.random()
     delay_mean = 0.5 * (IGN_DELAY_LO + IGN_DELAY_HI)
     delay_half = 0.5 * (IGN_DELAY_HI - IGN_DELAY_LO)
     ign_cmd_t = -1.0
-    gust = 0.0
+    gust_x, gust_y = 0.0, 0.0
 
     robust_plan = stage >= 3
     use_dragcomp = stage >= 3
@@ -704,44 +810,55 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     use_imu_thrust = honest
 
     delay_est = IGN_DELAY_HI      # worst case: igniting too low is unrecoverable
-    h_cmd, t_cmd, h_min = find_ignition(vx0, vz0, CD_AXIAL, delay_est, robust_plan,
+    # The ignition search is planar and exact in 3-D: it flies the projection, whose
+    # horizontal velocity direction is invariant, so only the SPEED matters.
+    h_cmd, t_cmd, h_min = find_ignition(vh0, vz0, CD_AXIAL, delay_est, robust_plan,
                                         use_dragcomp, use_terminal)
     t_ign = t_cmd + ign_delay
     h_target_plan = 0.35 if use_margin else 0.0
 
     # ---- state ----
     mass = m_dry + M_PROP
-    h, pos_x = H_START, 0.0
-    vx, vz = vx0, vz0
-    # trim the initial attitude into the RELATIVE wind
-    theta = math.atan2(-(vx - wind_mean), -vz)
-    omega = 0.0
+    h, pos_x, pos_y = H_START, 0.0, 0.0
+    vx = vh0 * math.cos(ent_az)
+    vy = vh0 * math.sin(ent_az)
+    vz = vz0
+    # trim the initial attitude into the RELATIVE wind: b points along -v_rel, i.e.
+    # the nose (the leading end) is aligned with the flight path.
+    r_x, r_y, r_z = -(vx - wind_mx), -(vy - wind_my), -vz
+    r_n = math.sqrt(r_x * r_x + r_y * r_y + r_z * r_z)
+    bx, by, bz = r_x / r_n, r_y / r_n, r_z / r_n
+    wx, wy, wz = 0.0, 0.0, 0.0
     xi = 0.0
 
     # ---- estimator ----
-    theta_est = theta + align_err
+    bex, bey, bez = bx, by, bz
     xi_est = 0.0
     t_est_thrust = 0.0
     a_axial_f = 0.0
     flev_est = 1.0            # learned thrust-level scale factor (IMU trims the model)
 
-    # ---- actuators ----
-    tvc_pos, tvc_vel = 0.0, 0.0
+    # ---- actuators: two servos, one per gimbal axis ----
+    tvc1_pos, tvc1_vel = 0.0, 0.0
+    tvc2_pos, tvc2_vel = 0.0, 0.0
     act_k, k_vel = 0.6, 0.0
     target_k = 0.6
+    target_tvc1, target_tvc2 = 0.0, 0.0
 
-    # ---- controller memory ----
-    err_int, prev_err = 0.0, 0.0
-    vx_int = 0.0          # integral of horizontal velocity -> steady wind trim
-    ax_bias = 0.0
-    om_ff_f = 0.0         # low-passed command rate
-    alpha_ff_f = 0.0      # low-passed command acceleration
-    th_cmd_f, th_cmd_prev = 0.0, 0.0
+    # ---- controller memory (all attitude quantities are now VECTORS) ----
+    eix, eiy, eiz = 0.0, 0.0, 0.0        # integral of the attitude error
+    pex, pey, pez = 0.0, 0.0, 0.0        # previous attitude error (for the PID's D)
+    vx_int, vy_int = 0.0, 0.0            # integral of horizontal velocity -> wind trim
+    ax_bias, ay_bias = 0.0, 0.0
+    offx, offy, offz = 0.0, 0.0, 0.0     # low-passed command rate
+    afx, afy, afz = 0.0, 0.0, 0.0        # low-passed command acceleration
+    ucfx, ucfy, ucfz = 0.0, 0.0, 1.0     # filtered commanded direction
+    upx, upy, upz = 0.0, 0.0, 1.0        # previous filtered command
     k_param = p_to_k_array(4.0)
     xi_plan_start = 0.0
     warm_p, has_warm = 2.0, False
     panic = False
-    x_touch_target = 0.0
+    x_touch_target, y_touch_target = 0.0, 0.0
     committed = False
 
     engine_on = False
@@ -764,10 +881,12 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     min_h = H_START
 
     while t_total < 14.0:
-        # ---------------- gust (Ornstein-Uhlenbeck) ----------------
-        gust += (-gust / TAU_GUST) * DT_PHYS + d_gust * math.sqrt(
-            2.0 * DT_PHYS / TAU_GUST) * np.random.normal()
-        wind = wind_mean + gust
+        # ---------------- gust (Ornstein-Uhlenbeck, one process per axis) ----------
+        g_sig = d_gust * R2 * math.sqrt(2.0 * DT_PHYS / TAU_GUST)
+        gust_x += (-gust_x / TAU_GUST) * DT_PHYS + g_sig * np.random.normal()
+        gust_y += (-gust_y / TAU_GUST) * DT_PHYS + g_sig * np.random.normal()
+        wind_x = wind_mx + gust_x
+        wind_y = wind_my + gust_y
 
         # ---------------- ignition ----------------
         if use_altign and (not engine_on) and ign_cmd_t < 0.0 and step % CTRL_DIV == 0:
@@ -787,46 +906,82 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
             xi_plan_start = 0.0
             if use_posctl:
                 # commit the touchdown point we are already heading for; asking for a
-                # return to x=0 from 15 m/s at 30 m would be an infeasible divert
+                # return to the origin from 15 m/s at 30 m would be an infeasible divert
                 svz = abs(vz) if abs(vz) > 0.5 else 0.5
-                x_touch_target = pos_x + vx * (2.0 * max(h, 0.1) / svz) * 0.5
+                lead = (2.0 * max(h, 0.1) / svz) * 0.5
+                x_touch_target = pos_x + vx * lead
+                y_touch_target = pos_y + vy * lead
                 committed = True
 
         # ---------------- planner (10 Hz) ----------------
         if engine_on and step % PLAN_DIV == 0:
             hp = h + h_bias if use_imu_thrust else h
-            dxp = (pos_x - x_touch_target) if (use_posctl and committed) else 0.0
+            # The projection is planar: reduce the horizontal state to its SPEED and,
+            # for position control, the component of the offset along that direction.
+            # (That last part is the one place the planar reduction is approximate,
+            # because a divert need not be parallel to the velocity. OPT_POSCTL is off
+            # by default and the residual is re-solved at 10 Hz.)
+            vhp = math.sqrt(vx * vx + vy * vy)
+            dxp = 0.0
+            if use_posctl and committed:
+                ox, oy = pos_x - x_touch_target, pos_y - y_touch_target
+                dxp = (ox * vx + oy * vy) / vhp if vhp > 1e-6 else math.sqrt(ox * ox + oy * oy)
+            ahp = math.sqrt(ax_bias * ax_bias + ay_bias * ay_bias)
+            if vhp > 1e-6:
+                ahp = (ax_bias * vx + ay_bias * vy) / vhp
             if robust_plan:
                 isp_p = 1.0 if honest else isp_s
                 flev_p = 1.0 if honest else flev_s
                 cd_p = CD_AXIAL if honest else cd
                 xi_p = xi_est if honest else xi
                 p_val, status = solve_p_illinois(
-                    hp, vx, vz, xi_p, mass, act_k, xi_p,
+                    hp, vhp, vz, xi_p, mass, act_k, xi_p,
                     isp_p, flev_p, cd_p, h_target_plan, warm_p, has_warm,
-                    use_dragcomp, use_posctl and committed, dxp, use_terminal, ax_bias)
+                    use_dragcomp, use_posctl and committed, dxp, use_terminal, ahp)
             else:
                 # stages 0-4 keep the original's privileged knowledge of the realised
                 # motor (isp_s, flev_s, cd) -- removing that cheat is a stage-5 change
                 p_val, status = solve_p_bisect(
-                    hp, vx, vz, xi, mass, act_k, xi,
+                    hp, vhp, vz, xi, mass, act_k, xi,
                     isp_s, flev_s, cd, 25,
-                    use_dragcomp, use_posctl and committed, dxp, use_terminal, ax_bias)
+                    use_dragcomp, use_posctl and committed, dxp, use_terminal, ahp)
             panic = (status == 1)
             k_param = p_to_k_array(4.0) if panic else p_to_k_array(p_val)
             xi_plan_start = (xi_est if honest else xi) if robust_plan else xi
             warm_p, has_warm = p_val, True
 
         # ---------------- estimator update ----------------
-        gyro = omega + gyro_bias + math.radians(d_gyn * np.random.normal())
+        # Body-perpendicular frame: the two gimbal axes, and also the frame the
+        # attitude and gyro errors are expressed in. A gyro bias is fixed in the BODY,
+        # so putting its components here (rather than in inertial axes) is what makes
+        # it behave like a real bias.
+        u1x, u1y, u1z, u2x, u2y, u2z = gimbal_basis(bx, by, bz)
+
+        gn1 = math.radians(d_gyn * R2 * np.random.normal())
+        gn2 = math.radians(d_gyn * R2 * np.random.normal())
+        gc1, gc2 = gyro_b1 + gn1, gyro_b2 + gn2
+        gyx = wx + gc1 * u1x + gc2 * u2x
+        gyy = wy + gc1 * u1y + gc2 * u2y
+        gyz = wz + gc1 * u1z + gc2 * u2z
+
         # Fused AHRS: the absolute attitude error is BOUNDED (offset + noise), it does not
         # integrate away. A free-running gyro integration would misrepresent this vehicle,
         # whose attitude solution is corrected by baro/UWB/GPS/LiDAR fusion.
-        theta_est = theta + att_err + align_err + math.radians(
-            d_attn * np.random.normal())
+        # In 3-D the error is a small TILT of the estimated body axis, applied in the
+        # perpendicular plane, so its magnitude is the total attitude error in any
+        # azimuth rather than a per-axis one.
+        ae1 = att_e1 + align_1 + math.radians(d_attn * R2 * np.random.normal())
+        ae2 = att_e2 + align_2 + math.radians(d_attn * R2 * np.random.normal())
+        bex = bx + ae1 * u1x + ae2 * u2x
+        bey = by + ae1 * u1y + ae2 * u2y
+        bez = bz + ae1 * u1z + ae2 * u2z
+        b_en = math.sqrt(bex * bex + bey * bey + bez * bez)
+        bex, bey, bez = bex / b_en, bey / b_en, bez / b_en
+
         h_est = h + h_bias + d_hn * np.random.normal()
         vz_est = vz + d_vn * np.random.normal()
         vx_est = vx + d_vn * np.random.normal()
+        vy_est = vy + d_vn * np.random.normal()
 
         # ---------------- controller (200 Hz) ----------------
         if step % CTRL_DIV == 0:
@@ -834,6 +989,8 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
             hg = h_est if use_imu_thrust else h
             vzg = vz_est if use_imu_thrust else vz
             vxg = vx_est if use_imu_thrust else vx
+            vyg = vy_est if use_imu_thrust else vy
+            vhg = math.sqrt(vxg * vxg + vyg * vyg)
             if hg < 0.0:
                 hg = 0.0
 
@@ -853,7 +1010,7 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
                     if k_t > target_k:
                         target_k = k_t
                 elif not use_terminal:
-                    v_imp = math.sqrt(vxg * vxg + vzg * vzg + 2.0 * G * hg)
+                    v_imp = math.sqrt(vhg * vhg + vzg * vzg + 2.0 * G * hg)
                     if v_imp < 1.75 or vzg >= 0.0:
                         target_k = K_MIN
                 if vzg >= 0.0 and hg < 1.0:
@@ -861,40 +1018,69 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
             else:
                 target_k = 0.6
 
-            # ---- guidance: commanded tilt (shared with the planner) ----
-            dx_err = (pos_x - x_touch_target) if (use_posctl and committed) else 0.0
+            # ---- guidance: commanded thrust DIRECTION (shared with the planner) ----
+            dx_err, dy_err = 0.0, 0.0
+            if use_posctl and committed:
+                dx_err = pos_x - x_touch_target
+                dy_err = pos_y - y_touch_target
             if use_windtrim and engine_on:
-                vx_int += vxg * dt_c
-                vx_int = clampf(vx_int, -8.0, 8.0)
+                vx_int = clampf(vx_int + vxg * dt_c, -8.0, 8.0)
+                vy_int = clampf(vy_int + vyg * dt_c, -8.0, 8.0)
                 ax_bias = -KI_VX * vx_int
-            th_cmd, t_go = guidance_tilt(hg, vxg, vzg, mass, CD_AXIAL,
-                                         use_dragcomp, use_posctl and committed, dx_err,
-                                         ax_bias)
+                ay_bias = -KI_VX * vy_int
+            ucx, ucy, ucz, t_go = guidance_dir(hg, vxg, vyg, vzg, mass, CD_AXIAL,
+                                               use_dragcomp, use_posctl and committed,
+                                               dx_err, dy_err, ax_bias, ay_bias)
             if abs(vzg) <= 0.1:
-                th_cmd = 0.0
+                ucx, ucy, ucz = 0.0, 0.0, 1.0
 
-            # time-constant based filter (the original used a per-step constant, so its
-            # bandwidth silently tracked dt)
+            # Time-constant based filter (the original used a per-step constant, so its
+            # bandwidth silently tracked dt). Filtering the DIRECTION VECTOR and
+            # renormalising is the right generalisation of filtering an angle: it cannot
+            # wrap, and it stays a valid direction for any pair of endpoints.
             a_f = dt_c / (0.030 + dt_c)
-            th_cmd_f += (th_cmd - th_cmd_f) * a_f
-            # A raw second difference of th_cmd_f at 200 Hz is pure noise amplification;
+            upx, upy, upz = ucfx, ucfy, ucfz
+            ucfx += (ucx - ucfx) * a_f
+            ucfy += (ucy - ucfy) * a_f
+            ucfz += (ucz - ucfz) * a_f
+            uc_n = math.sqrt(ucfx * ucfx + ucfy * ucfy + ucfz * ucfz)
+            if uc_n < 1e-9:
+                ucfx, ucfy, ucfz = 0.0, 0.0, 1.0
+            else:
+                ucfx, ucfy, ucfz = ucfx / uc_n, ucfy / uc_n, ucfz / uc_n
+            # The command's angular rate is the rotation that carries the previous
+            # direction onto the current one: u_prev x u_now, over dt.
+            # A raw second difference of that at 200 Hz is pure noise amplification, so
             # both the rate and the acceleration feedforwards are low-passed and clamped.
-            om_raw = (th_cmd_f - th_cmd_prev) / dt_c
-            th_cmd_prev = th_cmd_f
+            omrx = (upy * ucfz - upz * ucfy) / dt_c
+            omry = (upz * ucfx - upx * ucfz) / dt_c
+            omrz = (upx * ucfy - upy * ucfx) / dt_c
             a_ff = dt_c / (0.080 + dt_c)
-            om_ff_prev = om_ff_f
-            om_ff_f += (om_raw - om_ff_f) * a_ff
-            om_cmd_ff = clampf(om_ff_f, -3.0, 3.0)
-            alpha_ff_f += ((om_ff_f - om_ff_prev) / dt_c - alpha_ff_f) * a_ff
-            alpha_ff = clampf(alpha_ff_f, -20.0, 20.0)
+            opx, opy, opz = offx, offy, offz
+            offx += (omrx - offx) * a_ff
+            offy += (omry - offy) * a_ff
+            offz += (omrz - offz) * a_ff
+            ffm = math.sqrt(offx * offx + offy * offy + offz * offz)
+            sc_ff = 3.0 / ffm if ffm > 3.0 else 1.0
+            afx += ((offx - opx) / dt_c - afx) * a_ff
+            afy += ((offy - opy) / dt_c - afy) * a_ff
+            afz += ((offz - opz) / dt_c - afz) * a_ff
+            afm = math.sqrt(afx * afx + afy * afy + afz * afz)
+            sc_af = 20.0 / afm if afm > 20.0 else 1.0
 
-            # ---- aero estimate (from the estimated state, not the truth) ----
-            v_rel_x = vx - wind
-            v2 = v_rel_x * v_rel_x + vz * vz
+            # ---- aero estimate (true relative wind, ESTIMATED attitude) ----
+            rvx, rvy, rvz = vx - wind_x, vy - wind_y, vz
+            v2 = rvx * rvx + rvy * rvy + rvz * rvz
             q = 0.5 * RHO * v2
-            aoa_est = 0.0
+            # a_hat = -v_rel, the direction the nose should point to fly at zero
+            # incidence. cos(aoa) = a_hat . b, and (a_hat - cos(aoa) b) is the normal
+            # direction scaled by sin(aoa) -- so the aero model needs no trig at all.
+            ahx, ahy, ahz = 0.0, 0.0, 1.0
+            cos_ae = 1.0
             if v2 > 1.0:
-                aoa_est = wrap_pi(math.atan2(-v_rel_x, -vz) - theta_est)
+                vr = math.sqrt(v2)
+                ahx, ahy, ahz = -rvx / vr, -rvy / vr, -rvz / vr
+                cos_ae = ahx * bex + ahy * bey + ahz * bez
 
             # ---- thrust estimate the controller is allowed to use ----
             if use_imu_thrust:
@@ -905,7 +1091,7 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
                 # 115 deg/s tumble. The nominal curve plus the commanded throttle is
                 # known exactly on board; only the SCALE needs learning.
                 t_model = act_k * thrust_ref(xi_est)
-                t_imu = mass * a_axial_f - q * AREA * CD_AXIAL * math.cos(aoa_est)
+                t_imu = mass * a_axial_f - q * AREA * CD_AXIAL * cos_ae
                 if t_model > 40.0 and t_imu > 20.0:
                     flev_est += (t_imu / t_model - flev_est) * 0.05
                     flev_est = clampf(flev_est, 0.80, 1.20)
@@ -916,67 +1102,146 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
             # loop gain up by orders of magnitude
             t_for_inv = t_est_thrust if t_est_thrust > 25.0 else 25.0
 
-            theta_err = wrap_pi(th_cmd_f - theta_est)
+            # ---- attitude error as a ROTATION VECTOR ----
+            # e = b x u_cmd points along the rotation axis that closes the error and has
+            # magnitude sin(error). Rescaling to the angle gives the exact vector
+            # generalisation of the planar theta_err -- with no wrapping, no gimbal lock,
+            # and, because e is perpendicular to b by construction, no commanded roll.
+            eex = bey * ucfz - bez * ucfy
+            eey = bez * ucfx - bex * ucfz
+            eez = bex * ucfy - bey * ucfx
+            e_sin = math.sqrt(eex * eex + eey * eey + eez * eez)
+            e_cos = bex * ucfx + bey * ucfy + bez * ucfz
+            if e_sin > 1e-9:
+                e_ang = math.asin(e_sin if e_sin < 1.0 else 1.0)
+                if e_cos < 0.0:
+                    e_ang = math.pi - e_ang
+                e_sc = e_ang / e_sin
+                eex, eey, eez = eex * e_sc, eey * e_sc, eez * e_sc
+
+            # gimbal axes as the CONTROLLER sees them (from the estimate, not the truth)
+            c1x, c1y, c1z, c2x, c2y, c2z = gimbal_basis(bex, bey, bez)
+
             I_pitch = mass * (L_BODY * L_BODY / 12.0 + _CG_OFFSET * _CG_OFFSET)
+            # aero cancellation from the ESTIMATED state, same arm as the plant.
+            # tau = L_CP * (b x F_normal), and F_normal = qA*CNA*(a_hat - cos*b), so the
+            # whole feedforward is one cross product.
+            ffk = q * AREA * C_N_ALPHA * L_CP * ff_arm_scale
+            tafx = ffk * (bey * ahz - bez * ahy)
+            tafy = ffk * (bez * ahx - bex * ahz)
+            tafz = ffk * (bex * ahy - bey * ahx)
+            inv = 1.0 / (t_for_inv * L_GIMBAL)
 
             if use_cascade:
                 # ---- outer attitude P -> rate command; inner rate P -> ang. accel ----
                 k_rate = 2.0 * zeta * omega_n
                 k_th = omega_n / (2.0 * zeta)
-                err_int += theta_err * dt_c
-                err_int = clampf(err_int, -0.25, 0.25)
-                om_cmd = k_th * theta_err + ki_att * err_int
+                eix += eex * dt_c
+                eiy += eey * dt_c
+                eiz += eez * dt_c
+                ei_m = math.sqrt(eix * eix + eiy * eiy + eiz * eiz)
+                if ei_m > 0.25:
+                    ei_s = 0.25 / ei_m
+                    eix, eiy, eiz = eix * ei_s, eiy * ei_s, eiz * ei_s
+                ocx = k_th * eex + ki_att * eix
+                ocy = k_th * eey + ki_att * eiy
+                ocz = k_th * eez + ki_att * eiz
                 if use_cmdff:
-                    om_cmd += om_cmd_ff
-                om_err = om_cmd - gyro
-                alpha_req = k_rate * om_err
+                    ocx += offx * sc_ff
+                    ocy += offy * sc_ff
+                    ocz += offz * sc_ff
+                arx = k_rate * (ocx - gyx)
+                ary = k_rate * (ocy - gyy)
+                arz = k_rate * (ocz - gyz)
                 if use_cmdff:
-                    alpha_req += alpha_ff
-                tau_req = I_pitch * alpha_req
-                # aero cancellation from the ESTIMATED state, same arm as the plant
-                tau_aero = q * AREA * C_N_ALPHA * math.sin(aoa_est) * L_CP * ff_arm_scale
-                tau_req -= tau_aero
-                sin_d = clampf(-tau_req / (t_for_inv * L_GIMBAL), -0.999, 0.999)
-                servo_cmd = math.degrees(math.asin(sin_d)) * TVC_RATIO
+                    arx += afx * sc_af
+                    ary += afy * sc_af
+                    arz += afz * sc_af
+                trx = I_pitch * arx - tafx
+                trqy = I_pitch * ary - tafy
+                trqz = I_pitch * arz - tafz
+                # Dynamic inversion, in vector form. The gimbal produces
+                #   tau = -L * T * (b x s),   s = the nozzle deflection, perpendicular to b
+                # and since s is perpendicular to b that inverts EXACTLY to
+                #   s = (b x tau) / (L * T).
+                # In the plane this is sin(delta) = -tau/(T*L), the scalar law, so nothing
+                # about the tuning changes when the second axis is added.
+                sqx = (bey * trqz - bez * trqy) * inv
+                sqy = (bez * trx - bex * trqz) * inv
+                sqz = (bex * trqy - bey * trx) * inv
+                sd1 = clampf(sqx * c1x + sqy * c1y + sqz * c1z, -0.999, 0.999)
+                sd2 = clampf(sqx * c2x + sqy * c2y + sqz * c2z, -0.999, 0.999)
+                servo1 = math.degrees(math.asin(sd1)) * TVC_RATIO
+                servo2 = math.degrees(math.asin(sd2)) * TVC_RATIO
             else:
-                # ---- original single-loop PID on theta ----
-                p_term = kp * theta_err
+                # ---- original single-loop PID, now on the error VECTOR ----
                 if use_gyro_d:
-                    d_term = kd * (om_cmd_ff - gyro)
+                    dtx = kd * (offx * sc_ff - gyx)
+                    dty = kd * (offy * sc_ff - gyy)
+                    dtz = kd * (offz * sc_ff - gyz)
                 else:
-                    d_term = kd * (theta_err - prev_err) / dt_c
-                prev_err = theta_err
-                i_term = ki * (err_int + theta_err * dt_c) if engine_on else 0.0
-                raw = -(p_term + i_term + d_term) * TVC_SERVO_MAX
+                    dtx = kd * (eex - pex) / dt_c
+                    dty = kd * (eey - pey) / dt_c
+                    dtz = kd * (eez - pez) / dt_c
+                pex, pey, pez = eex, eey, eez
+                ii = ki if engine_on else 0.0
+                pidx = kp * eex + ii * (eix + eex * dt_c) + dtx
+                pidy = kp * eey + ii * (eiy + eey * dt_c) + dty
+                pidz = kp * eez + ii * (eiz + eez * dt_c) + dtz
+                # A demand about the +y axis deflects the nozzle along -u1, which is the
+                # same 90-degree rotation the dynamic inversion applies: s ~ b x demand.
+                # That is where the planar law's leading minus sign comes from.
+                rwx = bey * pidz - bez * pidy
+                rwy = bez * pidx - bex * pidz
+                rwz = bex * pidy - bey * pidx
+                raw1 = (rwx * c1x + rwy * c1y + rwz * c1z) * TVC_SERVO_MAX
+                raw2 = (rwx * c2x + rwy * c2y + rwz * c2z) * TVC_SERVO_MAX
 
-                ff = 0.0
+                ff1, ff2 = 0.0, 0.0
                 if v2 > 1.0 and t_est_thrust > 1.0 and engine_on:
-                    f_n = q * AREA * C_N_ALPHA * math.sin(aoa_est)
-                    arm = L_CP * ff_arm_scale
-                    req_sin = f_n * arm / (t_for_inv * L_GIMBAL)
-                    req_sin = clampf(req_sin, -0.0872, 0.0872)
-                    ff = math.degrees(math.asin(req_sin)) * TVC_RATIO
+                    fvx = -(bey * tafz - bez * tafy) * inv
+                    fvy = -(bez * tafx - bex * tafz) * inv
+                    fvz = -(bex * tafy - bey * tafx) * inv
+                    r1 = clampf(fvx * c1x + fvy * c1y + fvz * c1z, -0.0872, 0.0872)
+                    r2 = clampf(fvx * c2x + fvy * c2y + fvz * c2z, -0.0872, 0.0872)
+                    ff1 = math.degrees(math.asin(r1)) * TVC_RATIO
+                    ff2 = math.degrees(math.asin(r2)) * TVC_RATIO
 
-                servo_cmd = raw + ff
+                servo1 = raw1 + ff1
+                servo2 = raw2 + ff2
                 if use_dyninv:
-                    servo_cmd *= T_REF / t_for_inv
+                    dyn_s = T_REF / t_for_inv
+                    servo1 *= dyn_s
+                    servo2 *= dyn_s
 
-                # conditional integration (anti-windup)
-                if servo_cmd > TVC_SERVO_MAX:
-                    if engine_on and theta_err < 0.0:
-                        err_int += theta_err * dt_c
-                elif servo_cmd < -TVC_SERVO_MAX:
-                    if engine_on and theta_err > 0.0:
-                        err_int += theta_err * dt_c
-                else:
-                    if engine_on:
-                        err_int += theta_err * dt_c
+                # conditional integration (anti-windup), per gimbal axis. q1/q2 are the
+                # error components that drive each servo positive, so the original's
+                # "keep integrating only while the error still pushes that way" rule
+                # carries over unchanged.
+                q1 = rwx * c1x + rwy * c1y + rwz * c1z
+                q2 = rwx * c2x + rwy * c2y + rwz * c2z
+                ok1 = engine_on and (q1 > 0.0 if servo1 > TVC_SERVO_MAX
+                                     else (q1 < 0.0 if servo1 < -TVC_SERVO_MAX else True))
+                ok2 = engine_on and (q2 > 0.0 if servo2 > TVC_SERVO_MAX
+                                     else (q2 < 0.0 if servo2 < -TVC_SERVO_MAX else True))
+                d_e1 = (eex * c1x + eey * c1y + eez * c1z) * dt_c
+                d_e2 = (eex * c2x + eey * c2y + eez * c2z) * dt_c
+                # servo 1 is driven by the u2 error component and vice versa, so the
+                # gate for one axis applies to the other's integral component
+                if not ok1:
+                    d_e2 = 0.0
+                if not ok2:
+                    d_e1 = 0.0
+                eix += d_e1 * c1x + d_e2 * c2x
+                eiy += d_e1 * c1y + d_e2 * c2y
+                eiz += d_e1 * c1z + d_e2 * c2z
 
             if not engine_on:
-                servo_cmd = 0.0
-            servo_cmd = clampf(servo_cmd, -TVC_SERVO_MAX, TVC_SERVO_MAX)
-            servo_cmd = round(servo_cmd / SERVO_QUANT) * SERVO_QUANT
-            target_tvc = servo_cmd
+                servo1, servo2 = 0.0, 0.0
+            servo1 = clampf(servo1, -TVC_SERVO_MAX, TVC_SERVO_MAX)
+            servo2 = clampf(servo2, -TVC_SERVO_MAX, TVC_SERVO_MAX)
+            target_tvc1 = round(servo1 / SERVO_QUANT) * SERVO_QUANT
+            target_tvc2 = round(servo2 / SERVO_QUANT) * SERVO_QUANT
 
         # ---------------- throttle actuator ----------------
         e_k = target_k - act_k
@@ -994,21 +1259,34 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
                 act_k, k_vel = target_k, 0.0
         act_k = clampf(act_k, K_MIN, K_MAX)
 
-        # ---------------- servo actuator ----------------
-        e_s = target_tvc - tvc_pos
+        # ---------------- servo actuators (one per gimbal axis) ----------------
+        # Two independent servos, so the travel envelope is a SQUARE, not a cone: each
+        # axis has its own limit, which is what a two-servo gimbal ring actually gives.
+        e_s = target_tvc1 - tvc1_pos
         if abs(e_s) < 0.01:
-            tvc_pos, tvc_vel = target_tvc, 0.0
+            tvc1_pos, tvc1_vel = target_tvc1, 0.0
         else:
             d_s = 1.0 if e_s > 0.0 else -1.0
-            v_safe = math.sqrt(2.0 * TVC_MAX_ACCEL * abs(e_s))
-            v_t = d_s * min(TVC_MAX_SPEED, v_safe)
-            dv = v_t - tvc_vel
+            v_t = d_s * min(TVC_MAX_SPEED, math.sqrt(2.0 * TVC_MAX_ACCEL * abs(e_s)))
             dv_max = TVC_MAX_ACCEL * DT_PHYS
-            tvc_vel += clampf(dv, -dv_max, dv_max)
-            tvc_pos += tvc_vel * DT_PHYS
-            if (e_s > 0.0 and tvc_pos > target_tvc) or (e_s < 0.0 and tvc_pos < target_tvc):
-                tvc_pos, tvc_vel = target_tvc, 0.0
-        tvc_pos = clampf(tvc_pos, -TVC_SERVO_MAX, TVC_SERVO_MAX)
+            tvc1_vel += clampf(v_t - tvc1_vel, -dv_max, dv_max)
+            tvc1_pos += tvc1_vel * DT_PHYS
+            if (e_s > 0.0 and tvc1_pos > target_tvc1) or (e_s < 0.0 and tvc1_pos < target_tvc1):
+                tvc1_pos, tvc1_vel = target_tvc1, 0.0
+        tvc1_pos = clampf(tvc1_pos, -TVC_SERVO_MAX, TVC_SERVO_MAX)
+
+        e_s = target_tvc2 - tvc2_pos
+        if abs(e_s) < 0.01:
+            tvc2_pos, tvc2_vel = target_tvc2, 0.0
+        else:
+            d_s = 1.0 if e_s > 0.0 else -1.0
+            v_t = d_s * min(TVC_MAX_SPEED, math.sqrt(2.0 * TVC_MAX_ACCEL * abs(e_s)))
+            dv_max = TVC_MAX_ACCEL * DT_PHYS
+            tvc2_vel += clampf(v_t - tvc2_vel, -dv_max, dv_max)
+            tvc2_pos += tvc2_vel * DT_PHYS
+            if (e_s > 0.0 and tvc2_pos > target_tvc2) or (e_s < 0.0 and tvc2_pos < target_tvc2):
+                tvc2_pos, tvc2_vel = target_tvc2, 0.0
+        tvc2_pos = clampf(tvc2_pos, -TVC_SERVO_MAX, TVC_SERVO_MAX)
 
         # ---------------- motor ----------------
         raw_thrust = 0.0
@@ -1019,41 +1297,67 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         elif engine_on and xi >= 1.0:
             prop_out = True
 
-        # ---------------- forces and moments ----------------
-        delta = math.radians(tvc_pos / TVC_RATIO) + noz_bias
-        v_rel_x = vx - wind
-        v2 = v_rel_x * v_rel_x + vz * vz
+        # ---------------- forces and moments (all vectors) ----------------
+        # True gimbal axes. The controller worked in its own estimate of this frame;
+        # the nozzle actually deflects in this one.
+        p1x, p1y, p1z, p2x, p2y, p2z = gimbal_basis(bx, by, bz)
+        d1 = math.radians(tvc1_pos / TVC_RATIO) + noz_b1
+        d2 = math.radians(tvc2_pos / TVC_RATIO) + noz_b2
+        sd1, sd2 = math.sin(d1), math.sin(d2)
+        s_m2 = sd1 * sd1 + sd2 * sd2
+        if s_m2 > 0.999:                       # cannot deflect past the body-normal plane
+            s_sc = math.sqrt(0.999 / s_m2)
+            sd1, sd2, s_m2 = sd1 * s_sc, sd2 * s_sc, 0.999
+        # nozzle deflection vector (perpendicular to b) and the resulting thrust axis
+        sx = sd1 * p1x + sd2 * p2x
+        sy = sd1 * p1y + sd2 * p2y
+        sz = sd1 * p1z + sd2 * p2z
+        c_noz = math.sqrt(1.0 - s_m2)
+        tdx, tdy, tdz = c_noz * bx + sx, c_noz * by + sy, c_noz * bz + sz
+
+        rvx, rvy, rvz = vx - wind_x, vy - wind_y, vz
+        v2 = rvx * rvx + rvy * rvy + rvz * rvz
         v_rel = math.sqrt(v2)
         q = 0.5 * RHO * v2
 
-        f_ax = f_az = 0.0
-        tau_aero = 0.0
+        f_ax = f_ay = f_az = 0.0
+        tax = tay = taz = 0.0
         if v_rel > 0.05:
-            aoa = wrap_pi(math.atan2(-v_rel_x, -vz) - theta)
-            sa, ca = math.sin(aoa), math.cos(aoa)
-            # axial force along +body axis, normal force along the body perpendicular:
-            # ONE normal force feeding BOTH the moment and the translational balance
+            ahx, ahy, ahz = -rvx / v_rel, -rvy / v_rel, -rvz / v_rel
+            ca = ahx * bx + ahy * by + ahz * bz          # cos(angle of attack)
+            # ONE normal force feeding BOTH the moment and the translational balance.
+            # (a_hat - cos*b) is the normal direction scaled by sin(aoa) exactly, so the
+            # whole aero model needs no trigonometry -- and, unlike an atan2 formulation,
+            # it has no azimuth to go singular when the vehicle is exactly aligned.
             f_axial = q * AREA * cd * ca
-            f_norm = q * AREA * C_N_ALPHA * sa
-            bx, bz = math.sin(theta), math.cos(theta)
-            px, pz = math.cos(theta), -math.sin(theta)
-            f_ax = f_axial * bx + f_norm * px
-            f_az = f_axial * bz + f_norm * pz
-            # physically scaled pitch damping (was a magic 0.1*|v|*I, ~10x too large)
+            fnk = q * AREA * C_N_ALPHA
+            f_ax = f_axial * bx + fnk * (ahx - ca * bx)
+            f_ay = f_axial * by + fnk * (ahy - ca * by)
+            f_az = f_axial * bz + fnk * (ahz - ca * bz)
+            # moment = L_CP * (b x F_normal); the axial part contributes nothing.
+            # physically scaled damping (was a magic 0.1*|v|*I, ~10x too large)
             c_damp = 0.5 * RHO * v_rel * AREA * C_N_ALPHA * L_CP * L_CP
-            tau_aero = f_norm * L_CP - c_damp * omega
+            tax = L_CP * fnk * (by * ahz - bz * ahy) - c_damp * wx
+            tay = L_CP * fnk * (bz * ahx - bx * ahz) - c_damp * wy
+            taz = L_CP * fnk * (bx * ahy - by * ahx) - c_damp * wz
 
-        f_tx = thrust * math.sin(theta + delta)
-        f_tz = thrust * math.cos(theta + delta)
-        tau_thrust = -thrust * math.sin(delta) * L_GIMBAL
+        f_tx, f_ty, f_tz = thrust * tdx, thrust * tdy, thrust * tdz
+        # gimbal moment = (-L*b) x F = -L*T*(b x s): perpendicular to b, so it cannot
+        # induce roll no matter how the two axes are commanded
+        ttx = -L_GIMBAL * thrust * (by * sz - bz * sy)
+        tty = -L_GIMBAL * thrust * (bz * sx - bx * sz)
+        ttz = -L_GIMBAL * thrust * (bx * sy - by * sx)
 
         I_pitch = mass * (L_BODY * L_BODY / 12.0 + _CG_OFFSET * _CG_OFFSET)
         ax = (f_tx + f_ax) / mass
+        ay = (f_ty + f_ay) / mass
         az = (f_tz + f_az) / mass - G
-        ang_acc = (tau_thrust + tau_aero) / I_pitch
+        alx = (ttx + tax) / I_pitch
+        aly = (tty + tay) / I_pitch
+        alz = (ttz + taz) / I_pitch
 
         # body-axial specific force, as an accelerometer strapped to the axis would see it
-        a_axial_true = (f_tz + f_az) * math.cos(theta) + (f_tx + f_ax) * math.sin(theta)
+        a_axial_true = ((f_tx + f_ax) * bx + (f_ty + f_ay) * by + (f_tz + f_az) * bz)
         a_axial_meas = a_axial_true / mass + d_an * np.random.normal()
         a_axial_f += (a_axial_meas - a_axial_f) * 0.02
 
@@ -1061,7 +1365,8 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         if engine_on:
             dv_raw += raw_thrust / mass * DT_PHYS
             dv_clamp += (raw_thrust - thrust) / mass * DT_PHYS
-            dv_tilt += thrust * (1.0 - math.cos(theta + delta)) / mass * DT_PHYS
+            # steering cost: the vertical component the tilt gives away, in ANY azimuth
+            dv_tilt += thrust * (1.0 - tdz) / mass * DT_PHYS
             dv_grav += G * DT_PHYS
             if xi >= 1.0:
                 dv_coast += G * DT_PHYS
@@ -1069,26 +1374,40 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
 
         # ---------------- integrate ----------------
         nh = h + vz * DT_PHYS
-        if nh <= 0.0:
-            # sub-step to the ground plane: `frac` is a TIME here, so it must NOT be
-            # multiplied by dt again (the original did, making the correction 1000x small)
-            frac = h / (-vz) if vz < -1e-9 else 0.0
-            if frac > DT_PHYS:
-                frac = DT_PHYS
-            vx += ax * frac
-            vz += az * frac
-            omega += ang_acc * frac
-            pos_x += vx * frac
-            theta += omega * frac
+        touchdown = nh <= 0.0
+        # sub-step to the ground plane: `frac` is a TIME here, so it must NOT be
+        # multiplied by dt again (the original did, making the correction 1000x small)
+        dt_s = DT_PHYS
+        if touchdown:
+            dt_s = h / (-vz) if vz < -1e-9 else 0.0
+            if dt_s > DT_PHYS:
+                dt_s = DT_PHYS
+
+        vx += ax * dt_s
+        vy += ay * dt_s
+        vz += az * dt_s
+        wx += alx * dt_s
+        wy += aly * dt_s
+        wz += alz * dt_s
+        pos_x += vx * dt_s
+        pos_y += vy * dt_s
+        # b advances by the rotation w carries it through: db/dt = w x b. Renormalising
+        # and re-projecting w perpendicular to b each step holds the two invariants the
+        # continuous system has exactly -- |b| = 1, and no roll rate.
+        nbx = bx + (wy * bz - wz * by) * dt_s
+        nby = by + (wz * bx - wx * bz) * dt_s
+        nbz = bz + (wx * by - wy * bx) * dt_s
+        b_n = math.sqrt(nbx * nbx + nby * nby + nbz * nbz)
+        bx, by, bz = nbx / b_n, nby / b_n, nbz / b_n
+        w_dot_b = wx * bx + wy * by + wz * bz
+        wx -= w_dot_b * bx
+        wy -= w_dot_b * by
+        wz -= w_dot_b * bz
+
+        if touchdown:
             h = 0.0
             break
-
         h = nh
-        vx += ax * DT_PHYS
-        vz += az * DT_PHYS
-        omega += ang_acc * DT_PHYS
-        pos_x += vx * DT_PHYS
-        theta += omega * DT_PHYS
         if h < min_h:
             min_h = h
         if engine_on and xi < 1.0:
@@ -1114,15 +1433,19 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
             telem[n_tel, 0] = t_total
             telem[n_tel, 1] = h
             telem[n_tel, 2] = vx
-            telem[n_tel, 3] = vz
-            telem[n_tel, 4] = math.degrees(theta)
-            telem[n_tel, 5] = math.degrees(th_cmd_f)
-            telem[n_tel, 6] = tvc_pos
-            telem[n_tel, 7] = act_k
-            telem[n_tel, 8] = thrust
-            telem[n_tel, 9] = math.degrees(omega)
-            telem[n_tel, 10] = pos_x
-            telem[n_tel, 11] = xi
+            telem[n_tel, 3] = vy
+            telem[n_tel, 4] = vz
+            telem[n_tel, 5] = math.degrees(math.acos(clampf(bz, -1.0, 1.0)))
+            telem[n_tel, 6] = math.degrees(math.acos(clampf(ucfz, -1.0, 1.0)))
+            telem[n_tel, 7] = tvc1_pos
+            telem[n_tel, 8] = tvc2_pos
+            telem[n_tel, 9] = act_k
+            telem[n_tel, 10] = thrust
+            telem[n_tel, 11] = math.degrees(math.sqrt(wx * wx + wy * wy + wz * wz))
+            telem[n_tel, 12] = pos_x
+            telem[n_tel, 13] = pos_y
+            telem[n_tel, 14] = xi
+            telem[n_tel, 15] = math.degrees(math.atan2(by, bx))
             n_tel += 1
 
         t_total += DT_PHYS
@@ -1131,7 +1454,12 @@ def fly(stage, seed, vx0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         step += 1
 
     landed = h <= GATE_H
-    return (h, vx, vz, math.degrees(theta), math.degrees(omega), pos_x,
+    # Attitude is reported as the TOTAL tilt from vertical and the total angular rate,
+    # so the landing gates mean the same thing they did in the plane: how far from
+    # upright, and how fast it is turning -- in any azimuth, not just one.
+    tilt_deg = math.degrees(math.acos(clampf(bz, -1.0, 1.0)))
+    om_deg = math.degrees(math.sqrt(wx * wx + wy * wy + wz * wz))
+    return (h, vx, vy, vz, tilt_deg, om_deg, pos_x, pos_y,
             h_ign_actual, h_cmd, xi, 1.0 if prop_out else 0.0,
             1.0 if landed else 0.0, n_tel,
             dv_raw, dv_clamp, dv_tilt, dv_grav, dv_aero, vz_ign, dv_coast)
@@ -1154,23 +1482,25 @@ def run_mc(stage, vx_arr, vz_arr, seeds, kp, ki, kd, omega_n, zeta, ki_att, opts
     adaptation: exactly what tools/precalibrate.py fits and writes to flash.
     """
     n = seeds.shape[0]
-    dummy = np.zeros((1, 12), dtype=np.float64)
+    dummy = np.zeros((1, N_TELEM), dtype=np.float64)
     for i in prange(n):
         wn_i = omega_n + wn_slope * (abs(vz_arr[i]) - WN_REF_VZ)
         if wn_i < WN_MIN:
             wn_i = WN_MIN
         if wn_i > WN_MAX:
             wn_i = WN_MAX
-        (h, vx, vz, th, om, px, h_ign, h_cmd, xi, pout, landed, _,
+        (h, vx, vy, vz, th, om, px, py, h_ign, h_cmd, xi, pout, landed, _,
          dv_raw, dv_clamp, dv_tilt, dv_grav, dv_aero, vz_ign, dv_coast) = fly(
             stage, seeds[i], vx_arr[i], vz_arr[i], kp, ki, kd,
             wn_i, zeta, ki_att, opts, ff_arm_scale, honest, profile, False, dummy)
         out[i, 0] = h
-        out[i, 1] = vx
+        # column 1 is the horizontal SPEED, so the |vx| gate keeps its meaning in 3-D:
+        # it is now a limit on drift in any direction rather than along one axis
+        out[i, 1] = math.sqrt(vx * vx + vy * vy)
         out[i, 2] = vz
         out[i, 3] = th
         out[i, 4] = om
-        out[i, 5] = px
+        out[i, 5] = math.sqrt(px * px + py * py)
         out[i, 6] = h_ign
         out[i, 7] = h_cmd
         out[i, 8] = xi
@@ -1183,29 +1513,40 @@ def run_mc(stage, vx_arr, vz_arr, seeds, kp, ki, kd, omega_n, zeta, ki_att, opts
         out[i, 15] = dv_aero
         out[i, 16] = vz_ign
         out[i, 17] = dv_coast
+        out[i, 18] = vx
+        out[i, 19] = vy
 
 
 def score(out):
-    h, vx, vz, th, om = out[:, 0], out[:, 1], out[:, 2], out[:, 3], out[:, 4]
+    """Score a batch of flights.
+
+    In 3-D the horizontal gate is on the SPEED, the attitude gate on the total tilt
+    from vertical and the rate gate on the magnitude of the angular velocity. Each is
+    the rotationally symmetric reading of the planar gate, so a vehicle that drifts
+    0.6 m/s along each of two axes now fails a 0.75 m/s gate it would have passed
+    one axis at a time. That makes the 3-D numbers slightly harsher than the planar
+    ones by construction, which is the honest comparison.
+    """
+    h, vh, vz, th, om = out[:, 0], out[:, 1], out[:, 2], out[:, 3], out[:, 4]
     landed = out[:, 10] > 0.5
     g_vz = np.abs(vz) < GATE_VZ
-    g_vx = np.abs(vx) < GATE_VX
-    g_th = np.abs(th) < GATE_TH
-    g_om = np.abs(om) < GATE_OMEGA
-    orig = g_vz & g_vx & g_th                       # the original three gates
+    g_vh = vh < GATE_VH
+    g_th = th < GATE_TH
+    g_om = om < GATE_OMEGA
+    orig = g_vz & g_vh & g_th                       # the original three gates
     strict = orig & g_om & landed                   # + not tumbling + actually landed
-    pen = ((np.abs(vz) / GATE_VZ) ** 2 + (np.abs(vx) / GATE_VX) ** 2
-           + (np.abs(th) / GATE_TH) ** 2 + (np.abs(om) / GATE_OMEGA) ** 2
+    pen = ((np.abs(vz) / GATE_VZ) ** 2 + (vh / GATE_VH) ** 2
+           + (th / GATE_TH) ** 2 + (om / GATE_OMEGA) ** 2
            + np.where(landed, 0.0, 25.0))
     return {
         'orig': orig.mean() * 100, 'strict': strict.mean() * 100,
-        'vz': g_vz.mean() * 100, 'vx': g_vx.mean() * 100,
+        'vz': g_vz.mean() * 100, 'vh': g_vh.mean() * 100,
         'th': g_th.mean() * 100, 'om': g_om.mean() * 100,
         'landed': landed.mean() * 100,
         'pen': pen.mean(), 'pen_med': np.median(pen),
         'p95_vz': np.percentile(np.abs(vz), 95),
-        'p95_vx': np.percentile(np.abs(vx), 95),
-        'p95_th': np.percentile(np.abs(th), 95),
+        'p95_vh': np.percentile(vh, 95),
+        'p95_th': np.percentile(th, 95),
         'prop_out': (out[:, 9] > 0.5).mean() * 100,
     }
 
@@ -1222,6 +1563,12 @@ def wilson(k, n):
 
 
 def build_scenarios(n_per_state, seed0=20260729):
+    """Grid of entry states.
+
+    `vx_states` is the horizontal SPEED at H_START; its azimuth is drawn per flight
+    inside fly(), from that flight's seed, so every stage sees the identical set of
+    3-D entry geometries and the common-random-numbers comparison still holds.
+    """
     vx_states = np.arange(0.0, 16.0, 3.0)
     # entry envelope: 20 to 55 m/s down, in 5 m/s steps (8 states)
     vz_states = np.arange(-20.0, -56.0, -5.0)
@@ -1262,7 +1609,7 @@ def tune_cascade(vx_a, vz_a, seeds, kp, ki, kd, profile):
     gradient information.
     """
     best = None
-    out = np.zeros((seeds.shape[0], 18))
+    out = np.zeros((seeds.shape[0], N_OUT))
     print("  omega_n  zeta  ki_att |  strict%   penalty")
     for wn in (6.0, 9.0, 12.0, 16.0, 22.0):
         for z in (0.7, 1.0, 1.4):
@@ -1280,7 +1627,7 @@ def tune_cascade(vx_a, vz_a, seeds, kp, ki, kd, profile):
 def report(tag, vx_a, vz_a, seeds, kp, ki, kd, omega_n, zeta, ki_att, profile):
     """Run the whole ladder under one dispersion profile and print the table."""
     n = len(seeds)
-    out = np.zeros((n, 18))
+    out = np.zeros((n, N_OUT))
     print(f"\n{'='*100}")
     print(f"DISPERSION PROFILE {profile}: {PROFILE_NAMES[profile]}")
     print(f"{'='*100}")
@@ -1296,11 +1643,11 @@ def report(tag, vx_a, vz_a, seeds, kp, ki, kd, omega_n, zeta, ki_att, profile):
         print(f"{STAGE_NAMES[st]:<62} {sc['strict']:8.2f} "
               f"[{lo:5.1f},{hi:5.1f}] {sc['pen']:9.4f}")
 
-    print(f"\n{'stage':<8} {'landed':>8} {'|vz|':>7} {'|vx|':>7} {'|th|':>7} {'|om|':>7}"
-          f" {'p95vz':>7} {'p95vx':>7} {'p95th':>7} {'dry%':>6}")
+    print(f"\n{'stage':<8} {'landed':>8} {'|vz|':>7} {'|v_h|':>7} {'|th|':>7} {'|om|':>7}"
+          f" {'p95vz':>7} {'p95vh':>7} {'p95th':>7} {'dry%':>6}")
     for st, sc, _ in res:
-        print(f"{st:<8} {sc['landed']:8.2f} {sc['vz']:7.2f} {sc['vx']:7.2f} {sc['th']:7.2f} "
-              f"{sc['om']:7.2f} {sc['p95_vz']:7.2f} {sc['p95_vx']:7.3f} {sc['p95_th']:7.2f} "
+        print(f"{st:<8} {sc['landed']:8.2f} {sc['vz']:7.2f} {sc['vh']:7.2f} {sc['th']:7.2f} "
+              f"{sc['om']:7.2f} {sc['p95_vz']:7.2f} {sc['p95_vh']:7.3f} {sc['p95_th']:7.2f} "
               f"{sc['prop_out']:6.1f}")
 
     b, f = res[0][1], res[-1][1]
@@ -1309,19 +1656,19 @@ def report(tag, vx_a, vz_a, seeds, kp, ki, kd, omega_n, zeta, ki_att, profile):
     print(f"       penalty {b['pen']:.4f} -> {f['pen']:.4f}"
           f"   ({(1-f['pen']/max(b['pen'],1e-12))*100:+.1f} %)")
     print(f"       p95 |vz| {b['p95_vz']:.2f} -> {f['p95_vz']:.2f} m/s,"
-          f"  p95 |vx| {b['p95_vx']:.3f} -> {f['p95_vx']:.3f} m/s,"
+          f"  p95 |v_h| {b['p95_vh']:.3f} -> {f['p95_vh']:.3f} m/s,"
           f"  p95 |theta| {b['p95_th']:.2f} -> {f['p95_th']:.2f} deg")
 
     # ---- ideas that were measured and REJECTED, plus honesty checks ----
     # fair-baseline comparison: the original structure, but with D taken from the gyro
     print(f"\n  fair-baseline check (single-loop PID, D from the gyro not from d(error)/dt):")
-    print(f"  {'variant':<58} {'strict%':>8} {'p95vz':>7} {'p95vx':>7} {'p95th':>7} {'pen':>9}")
+    print(f"  {'variant':<58} {'strict%':>8} {'p95vz':>7} {'p95vh':>7} {'p95th':>7} {'pen':>9}")
     for st_fb in (0, 1):
         run_mc(st_fb, vx_a, vz_a, seeds, kp, ki, kd, omega_n, zeta, ki_att,
                OPT_GYROD, 1.0, False, profile, out)
         sc = score(out)
         print(f"  {'stage ' + str(st_fb) + ' + gyro-derived D':<58} {sc['strict']:8.2f} "
-              f"{sc['p95_vz']:7.2f} {sc['p95_vx']:7.3f} {sc['p95_th']:7.2f} {sc['pen']:9.4f}")
+              f"{sc['p95_vz']:7.2f} {sc['p95_vh']:7.3f} {sc['p95_th']:7.2f} {sc['pen']:9.4f}")
 
     print(f"\n  measured separately (not rungs on the ladder):")
     print(f"  {'variant':<58} {'strict%':>8} {'p95vz':>7} {'p95th':>7} {'pen':>9} {'dry%':>6}")
@@ -1369,13 +1716,13 @@ def main():
           f"x {n_per} runs), identical for every stage")
     print(f"rates         : plant {1/DT_PHYS:.0f} Hz, controller "
           f"{1/(DT_PHYS*CTRL_DIV):.0f} Hz, planner {1/(DT_PHYS*PLAN_DIV):.0f} Hz")
-    print(f"gates         : |vz|<{GATE_VZ} |vx|<{GATE_VX} |theta|<{GATE_TH} (original)"
+    print(f"gates         : |vz|<{GATE_VZ} |v_h|<{GATE_VH} |tilt|<{GATE_TH} (original)"
           f"  PLUS |omega|<{GATE_OMEGA} deg/s and h<{GATE_H} m (strict)")
     print(f"ignition delay: U({IGN_DELAY_LO}, {IGN_DELAY_HI}) s in both profiles")
 
     print("\ncompiling...", flush=True)
     t0 = time.time()
-    tmp = np.zeros((4, 18))
+    tmp = np.zeros((4, N_OUT))
     for st in (0, N_STAGES - 1):
         run_mc(st, vx_a[:4], vz_a[:4], seeds[:4], kp, ki, kd, omega_n, zeta, ki_att,
                15, 1.0, True, 1, tmp)
@@ -1409,8 +1756,8 @@ def main():
             grids = []
             for gi, (st, sc, o) in enumerate((res[0], res[-1])):
                 g = np.full((len(vz_states), len(vx_states)), np.nan)
-                ok = ((np.abs(o[:, 2]) < GATE_VZ) & (np.abs(o[:, 1]) < GATE_VX)
-                      & (np.abs(o[:, 3]) < GATE_TH) & (np.abs(o[:, 4]) < GATE_OMEGA)
+                ok = ((np.abs(o[:, 2]) < GATE_VZ) & (o[:, 1] < GATE_VH)
+                      & (o[:, 3] < GATE_TH) & (o[:, 4] < GATE_OMEGA)
                       & (o[:, 10] > 0.5))
                 for i, bb in enumerate(vz_states):
                     for j, aa in enumerate(vx_states):
@@ -1424,7 +1771,7 @@ def main():
                 ax.set_yticks(range(len(vz_states)))
                 ax.set_xticklabels([f"{v:.0f}" for v in vx_states])
                 ax.set_yticklabels([f"{v:.0f}" for v in vz_states])
-                ax.set_xlabel('initial Vx (m/s)')
+                ax.set_xlabel('initial horizontal speed (m/s)')
                 ax.set_ylabel('initial Vz (m/s)')
                 ax.set_title(f"stage {st}: {sc['strict']:.1f} % strict")
                 for i in range(len(vz_states)):
@@ -1441,7 +1788,7 @@ def main():
             ax.set_yticks(range(len(vz_states)))
             ax.set_xticklabels([f"{v:.0f}" for v in vx_states])
             ax.set_yticklabels([f"{v:.0f}" for v in vz_states])
-            ax.set_xlabel('initial Vx (m/s)')
+            ax.set_xlabel('initial horizontal speed (m/s)')
             ax.set_ylabel('initial Vz (m/s)')
             ax.set_title('improvement, points')
             for i in range(len(vz_states)):
@@ -1463,17 +1810,19 @@ def main():
         import matplotlib.pyplot as plt
         fig, axs = plt.subplots(4, 1, figsize=(11, 15), sharex=True)
         for st in (0, N_STAGES - 1):
-            tel = np.zeros((4000, 12))
+            tel = np.zeros((4000, N_TELEM))
             r = fly(st, 20260729 + 7, 12.0, -50.0, kp, ki, kd,
                     omega_n, zeta, ki_att, 0, 1.0, False, 1, True, tel)
-            m = tel[:r[11]]
+            m = tel[:r[13]]
+            vh = np.hypot(m[:, 2], m[:, 3])
             axs[0].plot(m[:, 0], m[:, 1], label=f"stage {st}")
-            axs[1].plot(m[:, 0], m[:, 3], label=f"stage {st} vz")
-            axs[1].plot(m[:, 0], m[:, 2], '--', label=f"stage {st} vx")
-            axs[2].plot(m[:, 0], m[:, 4], label=f"stage {st} theta")
-            axs[2].plot(m[:, 0], m[:, 5], '--', label=f"stage {st} cmd")
-            axs[3].plot(m[:, 0], m[:, 6], label=f"stage {st} servo")
-        for a, t in zip(axs, ('altitude (m)', 'velocity (m/s)', 'attitude (deg)',
+            axs[1].plot(m[:, 0], m[:, 4], label=f"stage {st} vz")
+            axs[1].plot(m[:, 0], vh, '--', label=f"stage {st} |v_h|")
+            axs[2].plot(m[:, 0], m[:, 5], label=f"stage {st} tilt")
+            axs[2].plot(m[:, 0], m[:, 6], '--', label=f"stage {st} cmd")
+            axs[3].plot(m[:, 0], m[:, 7], label=f"stage {st} servo 1")
+            axs[3].plot(m[:, 0], m[:, 8], '--', label=f"stage {st} servo 2")
+        for a, t in zip(axs, ('altitude (m)', 'velocity (m/s)', 'tilt from vertical (deg)',
                               'servo (deg)')):
             a.set_ylabel(t)
             a.grid(alpha=.4)

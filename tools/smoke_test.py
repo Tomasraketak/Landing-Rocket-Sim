@@ -125,39 +125,40 @@ print()
 print("=" * 72)
 print("SINGLE FLIGHT, EVERY STAGE (engine must actually light and land)")
 print("=" * 72)
-tel = np.zeros((5000, 12))
-print(f"  {'stage':>5} {'h_ign':>7} {'h_fin':>7} {'vz':>7} {'vx':>7} {'theta':>7} "
-      f"{'omega':>8} {'xi':>6} {'thr_max':>8}")
+tel = np.zeros((5000, L.N_TELEM))
+print(f"  {'stage':>5} {'h_ign':>7} {'h_fin':>7} {'vz':>7} {'|v_h|':>7} {'tilt':>7} "
+      f"{'|omega|':>8} {'xi':>6} {'thr_max':>8}")
 for st in range(L.N_STAGES):
     r = L.fly(st, 424242, 9.0, -47.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, True, tel)
-    (h, vx, vz, th, om, px, h_ign, h_cmd, xi, pout, landed, n) = r[:12]
+    (h, vx, vy, vz, th, om, px, py, h_ign, h_cmd, xi, pout, landed, n) = r[:14]
+    vh = math.hypot(vx, vy)
     m = tel[:n]
-    thr_max = m[:, 8].max() if n else 0.0
-    print(f"  {st:5d} {h_ign:7.1f} {h:7.3f} {vz:7.2f} {vx:7.2f} {th:7.2f} {om:8.2f} "
+    thr_max = m[:, 10].max() if n else 0.0
+    print(f"  {st:5d} {h_ign:7.1f} {h:7.3f} {vz:7.2f} {vh:7.2f} {th:7.2f} {om:8.2f} "
           f"{xi:6.3f} {thr_max:8.1f}")
     check(f"stage {st}: motor produced thrust", thr_max > 50.0)
     check(f"stage {st}: reached the ground", h <= L.GATE_H)
     check(f"stage {st}: burn progressed", xi > 0.05)
-    check(f"stage {st}: attitude stayed bounded", abs(th) < 90.0,
-          f"theta_fin={th:.1f} deg")
+    check(f"stage {st}: attitude stayed bounded", th < 90.0,
+          f"tilt_fin={th:.1f} deg")
 
 print()
 print("=" * 72)
 print("COMMON RANDOM NUMBERS: identical seed => identical dispersions")
 print("=" * 72)
 a = L.fly(0, 999, 6.0, -41.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
-          np.zeros((1, 12)))
+          np.zeros((1, L.N_TELEM)))
 b = L.fly(0, 999, 6.0, -41.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
-          np.zeros((1, 12)))
-check("same seed reproduces the flight exactly", a[:6] == b[:6])
+          np.zeros((1, L.N_TELEM)))
+check("same seed reproduces the flight exactly", a[:8] == b[:8])
 c = L.fly(0, 1000, 6.0, -41.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
-          np.zeros((1, 12)))
-check("different seed gives a different flight", a[:6] != c[:6])
+          np.zeros((1, L.N_TELEM)))
+check("different seed gives a different flight", a[:8] != c[:8])
 # the ignition solve must not depend on the controller stage (same plan, same scenario)
 # stages 0-3 differ only in the attitude controller, so the ignition solve must match;
 # stage 4 credits drag in the tilt law and stage 5 changes the margin, so both may differ
 ign = [L.fly(st, 555, 6.0, -41.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
-             np.zeros((1, 12)))[7] for st in range(3)]
+             np.zeros((1, L.N_TELEM)))[9] for st in range(3)]
 check("stages 0-2 share the same commanded ignition altitude",
       max(ign) - min(ign) < 1e-9, f"h_cmd = {ign[0]:.3f} m")
 

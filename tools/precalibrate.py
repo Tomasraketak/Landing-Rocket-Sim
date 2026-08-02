@@ -66,7 +66,7 @@ def main():
 
     n_per = 6 if args.quick else 16
     vx_a, vz_a, seeds, vxs, vzs = L.build_scenarios(n_per)
-    out = np.zeros((len(seeds), 18))
+    out = np.zeros((len(seeds), L.N_OUT))
     prof = args.profile
 
     print("=" * 78)
@@ -77,7 +77,7 @@ def main():
     print(f"objective               : mean quadratic penalty (smooth, not pass/fail)")
     print()
     print("compiling...", flush=True)
-    evaluate(vx_a[:4], vz_a[:4], seeds[:4], prof, 9.0, 1.0, 0.0, 0.0, np.zeros((4, 18)))
+    evaluate(vx_a[:4], vz_a[:4], seeds[:4], prof, 9.0, 1.0, 0.0, 0.0, np.zeros((4, L.N_OUT)))
 
     t0 = time.time()
     print("\ncoarse-to-fine search:")
@@ -105,15 +105,15 @@ def main():
     print("WHAT THE CALIBRATION IS WORTH")
     print("=" * 78)
     ref_sc, _ = evaluate(vx_a, vz_a, seeds, prof, 9.0, 1.0, 0.0, 0.0, out)
-    ref = {k: ref_sc[k] for k in ('strict', 'pen', 'p95_th', 'p95_vx', 'p95_vz')}
+    ref = {k: ref_sc[k] for k in ('strict', 'pen', 'p95_th', 'p95_vh', 'p95_vz')}
     ref_tilt = out[:, 13].mean()
     cal_sc, _ = evaluate(vx_a, vz_a, seeds, prof, wn, z, kia, slope, out)
     cal_tilt = out[:, 13].mean()
     rows = [
         ('strict success (%)', ref['strict'], cal_sc['strict'], '{:.2f}'),
         ('mean penalty', ref['pen'], cal_sc['pen'], '{:.4f}'),
-        ('p95 |theta| (deg)', ref['p95_th'], cal_sc['p95_th'], '{:.2f}'),
-        ('p95 |vx| (m/s)', ref['p95_vx'], cal_sc['p95_vx'], '{:.3f}'),
+        ('p95 tilt (deg)', ref['p95_th'], cal_sc['p95_th'], '{:.2f}'),
+        ('p95 |v_h| (m/s)', ref['p95_vh'], cal_sc['p95_vh'], '{:.3f}'),
         ('p95 |vz| (m/s)', ref['p95_vz'], cal_sc['p95_vz'], '{:.2f}'),
         ('tilt dV loss (m/s)', ref_tilt, cal_tilt, '{:.3f}'),
     ]
@@ -126,7 +126,7 @@ def main():
     print(f"  Steering costs only {cal_tilt:.2f} m/s of the ~{out[:,11].mean():.0f} m/s the grain")
     print(f"  delivers, so no gain set can recover the impulse deficit at the top of the")
     print(f"  entry envelope. What calibration buys is tighter attitude and horizontal")
-    print(f"  velocity control, which is what the |vx| and |theta| gates actually measure.")
+    print(f"  velocity control, which is what the |v_h| and tilt gates actually measure.")
 
     # ---------------- per-band table, the thing that goes in flash ----------------
     print()
@@ -144,7 +144,7 @@ def main():
         L.run_mc(STAGE, vx_a[m], vz_a[m], seeds[m], KP, KI, KD, wn, z, kia,
                  OPTS, 1.0, False, prof, out[:m.sum()], slope)
         sub = out[:m.sum()]
-        ok = ((np.abs(sub[:, 2]) < L.GATE_VZ) & (np.abs(sub[:, 1]) < L.GATE_VX)
+        ok = ((np.abs(sub[:, 2]) < L.GATE_VZ) & (np.abs(sub[:, 1]) < L.GATE_VH)
               & (np.abs(sub[:, 3]) < L.GATE_TH) & (np.abs(sub[:, 4]) < L.GATE_OMEGA)
               & (sub[:, 10] > 0.5))
         wn_b = min(L.WN_MAX, max(L.WN_MIN, wn + slope * (abs(vzb) - L.WN_REF_VZ)))

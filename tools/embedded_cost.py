@@ -167,6 +167,22 @@ print(f"  with asin(x)~x+x^3/6 and vector guidance: {att_opt} cyc = "
 print("  (the nozzle angle never exceeds 5 deg, where asin(x) = x + x^3/6 is exact to")
 print("   better than 1e-5 rad, so the library call is pure waste)")
 
+# TWO GIMBAL AXES. Roughly twice the arithmetic -- the gimbal basis (1 sqrt,
+# ~20 flop), the error cross product and its rescale, the roll-rate projection,
+# the aero feedforward cross product, the inversion cross product, two servo
+# outputs -- but NO sin/cos at all, because the attitude arrives as a unit vector
+# instead of an angle. The trig the planar version needed to turn theta into
+# (sin, cos) is exactly what pays for the second axis.
+att_3d = cycles(div=3, sqrt=3, flop=95, cmp=18)
+print(f"  two gimbal axes, full vector form       : {att_3d} cyc = "
+      f"{att_3d*200/F_CPU*100:.2f} % duty")
+print("  (twice the arithmetic of the planar loop, but no sin/cos: attitude arrives")
+print("   as a unit vector, so the two trig calls that turned theta into (sin, cos)")
+print("   disappear and more than pay for the second axis. The PLANNER costs nothing")
+print("   extra at all -- its projection stays planar, because the horizontal")
+print("   velocity's direction is invariant along a projected trajectory, so the 3-D")
+print("   command is the planar solution rotated into its azimuth: an identity.)")
+
 print()
 print("=" * 78)
 print("ONE-SHOT IGNITION SOLVE (find_ignition) -- NOT in the control loop")
@@ -191,8 +207,8 @@ print("SUMMARY / FLIGHT-PORT CHECKLIST")
 print("=" * 78)
 tot_duty = (budget_ms := warm * (sp / 2) * opt_step / F_CPU * 1e3) * 10 / 10
 print(f"  optimised planner at 10 Hz : {budget_ms:.2f} ms per replan -> {budget_ms:.1f} % duty")
-print(f"  attitude loop at 200 Hz    : {att_opt*200/F_CPU*100:.2f} % duty")
-print(f"  combined                   : ~{budget_ms + att_opt*200/F_CPU*100:.1f} % of ONE core")
+print(f"  attitude loop at 200 Hz    : {att_3d*200/F_CPU*100:.2f} % duty (two axes)")
+print(f"  combined                   : ~{budget_ms + att_3d*200/F_CPU*100:.1f} % of ONE core")
 print()
 print("  1. float32 everywhere. float64 on M33 is software-emulated (10-50x).")
 print("  2. Carry the thrust direction as a normalised vector, not an angle: removes")
@@ -207,5 +223,9 @@ print("     overrun can never delay a servo update.")
 print("  8. Static allocation only; no malloc in the flight path.")
 print("  9. thrust_ref does a linear scan of 11 points; a fixed-stride table indexed by")
 print("     xi makes it O(1).")
-print(" 10. Keep the 200 Hz attitude rate. The original ran its PID at 1 kHz on a")
-print("     noise-free derivative, which is not reproducible against a real gyro.")
+print(" 10. Keep the 200 Hz attitude rate. A PID at 1 kHz on a noise-free derivative is")
+print("     not reproducible against a real gyro.")
+print(" 11. Project the roll rate out of the measured rate. A two-axis gimbal cannot")
+print("     produce a torque about the body axis, so a roll component in the feedback")
+print("     asks for something impossible and the inversion answers with a deflection")
+print("     that does something else instead.")

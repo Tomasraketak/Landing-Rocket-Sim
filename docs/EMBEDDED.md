@@ -40,30 +40,71 @@ needs a *direction*, not an angle: carry the normalised acceleration vector `(ax
 
 ## Replan budget at 10 Hz
 
-Measured projections per replan: **28 always** for the original's fixed 25-iteration
-bisection, versus **6.8 cold / 7.2 warm** for the safeguarded false-position (Illinois) solve.
+Measured projections per replan: **28 always** for a fixed 25-iteration bisection, versus
+**4.4 cold / 4.6 warm** for the safeguarded false-position (Illinois) solve.
 
 | solver | projections | cycles | ms | CPU duty |
 |---|---|---|---|---|
 | original: 25× bisection, angle form | 28.0 | 2 851 010 | 19.01 | **19.0 %** |
-| Illinois cold start, angle form | 6.8 | 692 388 | 4.62 | 4.6 % |
-| Illinois warm start, angle form | 7.2 | 733 117 | 4.89 | 4.9 % |
-| Illinois warm start, **vector form** | 7.2 | 230 243 | 1.53 | 1.5 % |
-| + dt 0.02 → 0.04 with RK2 | 7.2 | 115 122 | **0.77** | **0.8 %** |
+| Illinois cold start, angle form | 4.4 | 448 016 | 2.99 | 3.0 % |
+| Illinois warm start, angle form | 4.6 | 468 380 | 3.12 | 3.1 % |
+| Illinois warm start, **vector form** | 4.6 | 147 100 | 0.98 | 1.0 % |
+| + dt 0.02 → 0.04 with RK2 | 4.6 | 73 550 | **0.49** | **0.5 %** |
 
-So the original's planner is feasible but expensive — 19% of one core, in a 19 ms burst every
-100 ms, which is a lot of jitter to hide from a servo loop. The optimised form is 0.8% in a
-0.77 ms burst.
+So a fixed-bisection planner is feasible but expensive — 19 % of one core, in a 19 ms burst
+every 100 ms, which is a lot of jitter to hide from a servo loop. The optimised form is 0.5 %
+in a 0.49 ms burst.
 
 ## Attitude loop at 200 Hz
 
 | version | cycles | duty at 200 Hz |
 |---|---|---|
-| cascade + dynamic inversion + aero FF | 815 | 0.11 % |
-| with `asin(x) ≈ x + x³/6`, vector guidance | 365 | 0.05 % |
+| one axis, cascade + dynamic inversion + aero FF | 815 | 0.11 % |
+| one axis, `asin(x) ≈ x + x³/6` + vector guidance | 365 | 0.05 % |
+| **two axes, full vector form** | **215** | **0.03 %** |
 
 Negligible either way. Note the nozzle deflection never exceeds 5°, where
 `asin(x) = x + x³/6` is accurate to better than 1e-5 rad — the library call is pure waste.
+
+### What the second TVC axis costs
+
+Less than doubling, and far less than it looks, because the expensive half of the problem
+does not become three-dimensional at all.
+
+**The guidance law stays planar.** Both horizontal accelerations it applies — the ZEV term
+`−v_h/t_go` and the drag credit — are anti-parallel to the horizontal velocity, so that
+velocity's direction never changes along a projected trajectory. The 3-D command is exactly
+the planar solution rotated into its azimuth (an identity, verified to 2e-16 over 200 000
+states). Therefore:
+
+| item | cost of the second axis |
+|---|---|
+| trajectory projection | **zero** — it stays 2-D |
+| planner / root find | **zero** |
+| ignition-altitude table | **zero** — still 1-D in \|Vz₀\| |
+| guidance direction call | one extra `sqrtf` |
+| attitude loop | ~2× the arithmetic, but **fewer cycles** — see below |
+
+The attitude loop ends up *cheaper* than the one-axis version it replaces: 215 cycles against
+365. That is not free lunch, it is an interface change. The planar loop spent two `sinf`/`cosf`
+calls — 240 cycles — turning the reported angle `theta` into `(sin θ, cos θ)`. The 3-D loop
+receives the attitude as a unit vector and needs no trigonometry at all, and that saving more
+than covers the extra cross products.
+
+If your fusion board can only send Euler angles, you pay those 240 cycles back and the two-axis
+loop lands near 455 — still 0.06 % duty, still irrelevant. Send the vector.
+
+Three things make the vector attitude loop cheap:
+
+- **attitude as a unit vector, error as `b × û`.** No Euler angles, no `atan2`, no wrapping,
+  no gimbal lock. Three multiplies and three subtractions.
+- **`asin(x)/x ≈ 1 + x²/6`** to rescale the error magnitude — one multiply-add, applied to the
+  whole vector at once, instead of three `asinf` calls.
+- **exact vector dynamic inversion**, `s = (b × τ)/(L·T)`. One cross product and one
+  reciprocal replace what a per-axis formulation would need, and it is not a linearisation:
+  the round trip reproduces the requested torque to 1e-14.
+
+The gimbal basis (one `sqrtf`, ~20 flops) is the only genuinely new cost.
 
 ## The one-shot ignition solve
 
@@ -86,9 +127,9 @@ worth more than the cycles.
 
 | | duty |
 |---|---|
-| optimised planner at 10 Hz | 0.8 % |
-| attitude loop at 200 Hz | 0.05 % |
-| **total** | **~0.9 % of one core** |
+| optimised planner at 10 Hz | 0.5 % |
+| two-axis attitude loop at 200 Hz | 0.03 % |
+| **total** | **~0.5 % of one core** |
 
 There is enormous headroom. The RP2350 is not remotely the constraint — which means the
 sensible use of the second core is isolation, not throughput.
@@ -102,7 +143,11 @@ sensible use of the second core is isolation, not throughput.
    the double variants.
 2. **Carry thrust direction as a normalised vector, not an angle.** Removes `atan2` + `sin`
    + `cos` from the projection inner loop — 2.9× faster per step, and it is also better
-   numerically near the tilt limits.
+   numerically near the tilt limits. In 3-D this matters more, not less: an Euler-angle
+   formulation would need a second angle, its own wrapping and a singularity to guard.
+2b. **Keep the projection planar.** The horizontal velocity's direction is invariant along a
+   projected trajectory, so a 3-D planner is not merely wasteful, it is unnecessary. Reduce
+   the horizontal state to its speed, solve in the plane, rotate the answer back.
 3. **`asin(x) → x + x³/6`** for the nozzle command (|δ| ≤ 5°).
 4. **Illinois warm start** instead of 25 fixed bisections — ~4× fewer projections for the
    same answer.
@@ -117,10 +162,14 @@ sensible use of the second core is isolation, not throughput.
 8. **Static allocation only.** No `malloc` in the flight path.
 9. **`thrust_ref` does a linear scan of 11 points.** A fixed-stride table indexed by ξ makes
    it O(1) and branch-free.
-10. **Keep the attitude loop at 200 Hz, not 1 kHz.** The original ran its PID at 1 kHz
-    differentiating a noise-free error signal, which is not reproducible against a real gyro.
-    200 Hz with gyro-derived rate is both cheaper and more faithful — see `RESULTS.md` for
-    what happens to the derivative-on-error form under real sensor noise (14.5% success).
+10. **Keep the attitude loop at 200 Hz, not 1 kHz.** A PID at 1 kHz differentiating a
+    noise-free error signal is not reproducible against a real gyro. 200 Hz with gyro-derived
+    rate is both cheaper and more faithful — see `RESULTS.md` for what happens to the
+    derivative-on-error form under real sensor noise (1.3 % success in 3-D).
+10b. **Project the roll rate out of the measured rate** before it reaches the loop. A
+    two-axis gimbal cannot produce a torque about the body axis, so a roll component in the
+    rate feedback asks for something impossible — and the inversion answers with a deflection
+    that does something else instead. One dot product and three multiply-subtracts.
 11. **Watch the FPU context-switch cost** if you run an RTOS: lazy FPU stacking on M33 adds
     latency to the first FP instruction after a context switch. Pin the control loop to one
     core and avoid switching inside it.

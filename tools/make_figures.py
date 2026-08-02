@@ -90,15 +90,15 @@ VARIANTS = [
 
 
 def mc(stage, opts, profile, vx_a, vz_a, seeds):
-    out = np.zeros((len(seeds), 18))
+    out = np.zeros((len(seeds), L.N_OUT))
     L.run_mc(stage, vx_a, vz_a, seeds, KP, KI, KD, WN, ZETA, KIA,
              opts, 1.0, False, profile, out)
     return out
 
 
 def strict(out):
-    return ((np.abs(out[:, 2]) < L.GATE_VZ) & (np.abs(out[:, 1]) < L.GATE_VX)
-            & (np.abs(out[:, 3]) < L.GATE_TH) & (np.abs(out[:, 4]) < L.GATE_OMEGA)
+    return ((np.abs(out[:, 2]) < L.GATE_VZ) & (out[:, 1] < L.GATE_VH)
+            & (out[:, 3] < L.GATE_TH) & (out[:, 4] < L.GATE_OMEGA)
             & (out[:, 10] > 0.5))
 
 
@@ -220,14 +220,16 @@ def main():
             o = data[(prof, lb)]
             ax.scatter(o[:, 1], o[:, 2], s=13, c=col, alpha=0.45, linewidths=0,
                        marker=mk, label=lb.replace('\n', ' '))
-        ax.add_patch(Rectangle((-L.GATE_VX, -L.GATE_VZ), 2 * L.GATE_VX, L.GATE_VZ,
+        # In 3-D the horizontal axis is a SPEED, so it cannot be negative: the gate is
+        # a half-box from the origin out to the drift limit, in any azimuth.
+        ax.add_patch(Rectangle((0.0, -L.GATE_VZ), L.GATE_VH, L.GATE_VZ,
                                fill=False, edgecolor=INK, linewidth=1.6,
                                linestyle='--', zorder=5))
-        ax.text(0, -L.GATE_VZ - 0.35, 'acceptance gate', ha='center', va='top',
-                fontsize=8.5, color=INK, fontweight='bold', zorder=6)
+        ax.text(L.GATE_VH * 0.5, -L.GATE_VZ - 0.35, 'acceptance gate', ha='center',
+                va='top', fontsize=8.5, color=INK, fontweight='bold', zorder=6)
         ax.axhline(0, color=MUTED, linewidth=1)
         ax.axvline(0, color=MUTED, linewidth=1)
-        ax.set_xlim(-4.5, 4.5)
+        ax.set_xlim(-0.15, 4.5)
         ax.set_ylim(-18, 1.5)
         style(ax, xlabel='horizontal speed at touchdown (m/s)',
               ylabel='vertical speed at touchdown (m/s)',
@@ -247,20 +249,22 @@ def main():
     # ==================================================================
     # FIG 4 - one flight, end to end
     # ==================================================================
-    tel = np.zeros((6000, 12))
+    tel = np.zeros((6000, L.N_TELEM))
     r = L.fly(3, 20260729 + 11, 9.0, -44.0, KP, KI, KD, WN, ZETA, KIA,
               OPT_ALTIGN, 1.0, False, 1, True, tel)
-    m = tel[:r[11]]
+    m = tel[:r[13]]
     t = m[:, 0]
-    t_ign = t[np.argmax(m[:, 8] > 1.0)] if (m[:, 8] > 1.0).any() else None
+    lit = m[:, 10] > 1.0
+    t_ign = t[np.argmax(lit)] if lit.any() else None
     fig, axs = plt.subplots(5, 1, figsize=(10.5, 13), sharex=True)
     panels = [
         ('altitude (m)', [(m[:, 1], S1, 'altitude')]),
-        ('speed (m/s)', [(m[:, 3], S1, 'vertical'), (m[:, 2], S2, 'horizontal')]),
-        ('attitude (deg)', [(m[:, 4], S1, 'actual'),
-                            (np.where(m[:, 8] > 1.0, m[:, 5], np.nan), S2, 'commanded')]),
-        ('servo (deg)', [(m[:, 6], S1, 'servo command')]),
-        ('thrust (N)', [(m[:, 8], S1, 'delivered thrust')]),
+        ('speed (m/s)', [(m[:, 4], S1, 'vertical'),
+                         (np.hypot(m[:, 2], m[:, 3]), S2, 'horizontal')]),
+        ('tilt from vertical (deg)', [(m[:, 5], S1, 'actual'),
+                                      (np.where(lit, m[:, 6], np.nan), S2, 'commanded')]),
+        ('servo (deg)', [(m[:, 7], S1, 'axis 1 (x)'), (m[:, 8], S2, 'axis 2 (y)')]),
+        ('thrust (N)', [(m[:, 10], S1, 'delivered thrust')]),
     ]
     for ax, (ylab, series) in zip(axs, panels):
         for vals, col, lab in series:
@@ -286,8 +290,8 @@ def main():
     fig.suptitle('A single landing, entry to touchdown',
                  fontsize=14, fontweight='bold', color=INK, x=0.055, ha='left')
     fig.text(0.055, 0.947, f'full dispersions · entry 9 m/s horizontal, 44 m/s down · '
-             f'touchdown {abs(r[2]):.2f} m/s vertical, {abs(r[1]):.2f} m/s horizontal, '
-             f'{abs(r[3]):.1f} deg off vertical',
+             f'touchdown {abs(r[3]):.2f} m/s vertical, {math.hypot(r[1], r[2]):.2f} m/s '
+             f'horizontal, {r[4]:.1f} deg off vertical',
              fontsize=9.5, color=INK2, ha='left')
     fig.tight_layout(rect=[0, 0, 1, 0.938])
     fig.savefig(f'{OUT}/fig4_single_flight.png', dpi=160)
@@ -348,20 +352,20 @@ def main():
     fig, axs = plt.subplots(1, 2, figsize=(13.5, 5.8))
     rng = np.random.default_rng(4)
     pick = rng.choice(len(seeds), size=min(n_show, len(seeds)), replace=False)
-    buf = np.zeros((6000, 12))
+    buf = np.zeros((6000, L.N_TELEM))
     n_ok = n_bad = 0
     for idx in pick:
         rr = L.fly(3, int(seeds[idx]), float(vx_a[idx]), float(vz_a[idx]),
                    KP, KI, KD, WN, ZETA, KIA, OPT_ALTIGN, 1.0, False, 1, True, buf)
-        mm = buf[:rr[11]]
-        good = (abs(rr[2]) < L.GATE_VZ and abs(rr[1]) < L.GATE_VX
-                and abs(rr[3]) < L.GATE_TH and abs(rr[4]) < L.GATE_OMEGA
-                and rr[10] > 0.5)
+        mm = buf[:rr[13]]
+        good = (abs(rr[3]) < L.GATE_VZ and math.hypot(rr[1], rr[2]) < L.GATE_VH
+                and rr[4] < L.GATE_TH and rr[5] < L.GATE_OMEGA
+                and rr[12] > 0.5)
         col = GOOD if good else CRIT
         a = 0.16 if good else 0.5
         z = 2 if good else 3
-        axs[0].plot(mm[:, 3], mm[:, 1], color=col, alpha=a, linewidth=1.0, zorder=z)
-        axs[1].plot(mm[:, 0], mm[:, 4], color=col, alpha=a, linewidth=1.0, zorder=z)
+        axs[0].plot(mm[:, 4], mm[:, 1], color=col, alpha=a, linewidth=1.0, zorder=z)
+        axs[1].plot(mm[:, 0], mm[:, 5], color=col, alpha=a, linewidth=1.0, zorder=z)
         n_ok += good
         n_bad += (not good)
     from matplotlib.lines import Line2D
@@ -378,7 +382,7 @@ def main():
     axs[0].legend(handles=leg, loc='upper left')
     axs[1].axhline(0, color=MUTED, linewidth=1)
     axs[1].set_ylim(-40, 40)
-    style(axs[1], xlabel='time from entry (s)', ylabel='attitude (deg)',
+    style(axs[1], xlabel='time from entry (s)', ylabel='tilt from vertical (deg)',
           title='attitude histories', gridaxis='both')
     axs[1].grid(alpha=0.7)
     axs[1].legend(handles=leg, loc='upper left')
@@ -477,6 +481,89 @@ def main():
     fig.savefig(f'{OUT}/fig7_deltav_budget.png', dpi=160)
     plt.close(fig)
     print("wrote fig7_deltav_budget.png")
+
+    # ==================================================================
+    # FIG 8 - the second axis: what 3-D actually buys and costs
+    # ==================================================================
+    fig, axs = plt.subplots(1, 3, figsize=(16.5, 5.4))
+    n_tr = 40 if args.quick else 140
+    pick = np.random.default_rng(19).choice(len(seeds), size=min(n_tr, len(seeds)),
+                                            replace=False)
+    buf = np.zeros((6000, L.N_TELEM))
+    n_ok = n_bad = 0
+    for idx in pick:
+        rr = L.fly(3, int(seeds[idx]), float(vx_a[idx]), float(vz_a[idx]),
+                   KP, KI, KD, WN, ZETA, KIA, OPT_ALTIGN, 1.0, False, 1, True, buf)
+        mm = buf[:rr[13]]
+        good = (abs(rr[3]) < L.GATE_VZ and math.hypot(rr[1], rr[2]) < L.GATE_VH
+                and rr[4] < L.GATE_TH and rr[5] < L.GATE_OMEGA and rr[12] > 0.5)
+        col, a = (GOOD, 0.30) if good else (CRIT, 0.6)
+        axs[0].plot(mm[:, 12], mm[:, 13], color=col, alpha=a, linewidth=1.0,
+                    zorder=2 if good else 3)
+        axs[0].plot(mm[-1, 12], mm[-1, 13], 'o', color=col, ms=3, alpha=a + 0.2)
+        n_ok += good
+        n_bad += (not good)
+    axs[0].plot(0, 0, '+', color=INK, ms=11, mew=2, zorder=5)
+    axs[0].set_aspect('equal', adjustable='datalim')
+    style(axs[0], xlabel='downrange x (m)', ylabel='crossrange y (m)',
+          title='ground tracks', gridaxis='both')
+    axs[0].grid(alpha=0.7)
+    from matplotlib.lines import Line2D
+    axs[0].legend(handles=[Line2D([0], [0], color=GOOD, lw=2.4,
+                                  label=f'landed within gates  ({n_ok})'),
+                           Line2D([0], [0], color=CRIT, lw=2.4,
+                                  label=f'outside gates  ({n_bad})')],
+                  loc='best')
+
+    # attitude excursion, seen looking down the vehicle's own axis
+    tel = np.zeros((6000, L.N_TELEM))
+    r = L.fly(3, 20260729 + 11, 9.0, -44.0, KP, KI, KD, WN, ZETA, KIA,
+              OPT_ALTIGN, 1.0, False, 1, True, tel)
+    m = tel[:r[13]]
+    lit = m[:, 10] > 1.0
+    tilt, az = m[:, 5], np.radians(m[:, 15])
+    tx, ty = tilt * np.cos(az), tilt * np.sin(az)
+    axs[1].plot(tx[~lit], ty[~lit], color=MUTED, linewidth=1.4, alpha=0.8,
+                label='coast (no authority)')
+    axs[1].plot(tx[lit], ty[lit], color=S1, linewidth=2.0, label='burn')
+    axs[1].plot(tx[lit][0], ty[lit][0], 'o', color=S1, ms=6)
+    circ = np.linspace(0, 2 * np.pi, 200)
+    axs[1].plot(L.GATE_TH * np.cos(circ), L.GATE_TH * np.sin(circ), '--',
+                color=INK, linewidth=1.4, zorder=5)
+    axs[1].annotate('attitude gate', xy=(L.GATE_TH * 0.71, L.GATE_TH * 0.71),
+                    xytext=(8.6, 12.0), fontsize=8.5, color=INK, fontweight='bold',
+                    arrowprops=dict(arrowstyle='->', color=MUTED, lw=1.1))
+    axs[1].plot(0, 0, '+', color=INK, ms=11, mew=2, zorder=6)
+    axs[1].set_xlim(-13.5, 13.5)
+    axs[1].set_ylim(-13.5, 13.5)
+    axs[1].set_aspect('equal')
+    style(axs[1], xlabel='tilt toward x (deg)', ylabel='tilt toward y (deg)',
+          title='attitude, looking down the body axis', gridaxis='both')
+    axs[1].grid(alpha=0.7)
+    axs[1].legend(loc='lower left', framealpha=0)
+
+    axs[2].plot(m[:, 0], m[:, 7], color=S1, label='servo axis 1 (x)')
+    axs[2].plot(m[:, 0], m[:, 8], color=S2, label='servo axis 2 (y)')
+    for lim in (L.TVC_SERVO_MAX, -L.TVC_SERVO_MAX):
+        axs[2].axhline(lim, color=INK, linestyle='--', linewidth=1.2)
+    axs[2].set_ylim(-12.4, 12.4)
+    axs[2].text(m[-1, 0], L.TVC_SERVO_MAX + 0.5, 'servo travel limit ', fontsize=8.5,
+                color=INK, fontweight='bold', va='bottom', ha='right')
+    style(axs[2], xlabel='time from entry (s)', ylabel='servo command (deg)',
+          title='both gimbal axes, one flight', gridaxis='both')
+    axs[2].grid(alpha=0.7)
+    axs[2].legend(loc='upper left', bbox_to_anchor=(0.015, 0.86))
+
+    fig.suptitle('Three dimensions: two TVC axes, one uncontrolled',
+                 fontsize=14, fontweight='bold', color=INK, x=0.035, ha='left')
+    fig.text(0.035, 0.918, 'the yaw axis is held at zero, so the two gimbal axes are '
+             'the whole attitude problem · entry azimuth and wind azimuth are drawn '
+             'independently per flight',
+             fontsize=9.5, color=INK2, ha='left')
+    fig.tight_layout(rect=[0, 0, 1, 0.90])
+    fig.savefig(f'{OUT}/fig8_three_axis.png', dpi=160)
+    plt.close(fig)
+    print("wrote fig8_three_axis.png")
 
     print(f"\nall figures written to {os.path.abspath(OUT)}")
 
