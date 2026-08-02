@@ -127,15 +127,16 @@ print("SINGLE FLIGHT, EVERY STAGE (engine must actually light and land)")
 print("=" * 72)
 tel = np.zeros((5000, L.N_TELEM))
 print(f"  {'stage':>5} {'h_ign':>7} {'h_fin':>7} {'vz':>7} {'|v_h|':>7} {'tilt':>7} "
-      f"{'|omega|':>8} {'xi':>6} {'thr_max':>8}")
+      f"{'|om_t|':>8} {'roll':>7} {'xi':>6} {'thr_max':>8}")
 for st in range(L.N_STAGES):
     r = L.fly(st, 424242, 9.0, -47.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, True, tel)
     (h, vx, vy, vz, th, om, px, py, h_ign, h_cmd, xi, pout, landed, n) = r[:14]
+    roll = r[21]
     vh = math.hypot(vx, vy)
     m = tel[:n]
     thr_max = m[:, 10].max() if n else 0.0
     print(f"  {st:5d} {h_ign:7.1f} {h:7.3f} {vz:7.2f} {vh:7.2f} {th:7.2f} {om:8.2f} "
-          f"{xi:6.3f} {thr_max:8.1f}")
+          f"{roll:7.1f} {xi:6.3f} {thr_max:8.1f}")
     check(f"stage {st}: motor produced thrust", thr_max > 50.0)
     check(f"stage {st}: reached the ground", h <= L.GATE_H)
     check(f"stage {st}: burn progressed", xi > 0.05)
@@ -151,6 +152,8 @@ a = L.fly(0, 999, 6.0, -41.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1,
 b = L.fly(0, 999, 6.0, -41.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
           np.zeros((1, L.N_TELEM)))
 check("same seed reproduces the flight exactly", a[:8] == b[:8])
+check("roll rate stays inside the stated envelope", abs(a[21]) <= L.ROLL_RATE_MAX + 1e-9,
+      f"roll = {a[21]:.1f} deg/s")
 c = L.fly(0, 1000, 6.0, -41.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
           np.zeros((1, L.N_TELEM)))
 check("different seed gives a different flight", a[:8] != c[:8])

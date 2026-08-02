@@ -291,7 +291,8 @@ def main():
                  fontsize=14, fontweight='bold', color=INK, x=0.055, ha='left')
     fig.text(0.055, 0.947, f'full dispersions · entry 9 m/s horizontal, 44 m/s down · '
              f'touchdown {abs(r[3]):.2f} m/s vertical, {math.hypot(r[1], r[2]):.2f} m/s '
-             f'horizontal, {r[4]:.1f} deg off vertical',
+             f'horizontal, {r[4]:.1f} deg off vertical · airframe rolling '
+             f'{abs(r[21]):.0f} deg/s throughout',
              fontsize=9.5, color=INK2, ha='left')
     fig.tight_layout(rect=[0, 0, 1, 0.938])
     fig.savefig(f'{OUT}/fig4_single_flight.png', dpi=160)
@@ -542,23 +543,25 @@ def main():
     axs[1].grid(alpha=0.7)
     axs[1].legend(loc='lower left', framealpha=0)
 
-    axs[2].plot(m[:, 0], m[:, 7], color=S1, label='servo axis 1 (x)')
-    axs[2].plot(m[:, 0], m[:, 8], color=S2, label='servo axis 2 (y)')
+    axs[2].plot(m[:, 0], m[:, 7], color=S1, label='servo axis 1 (body g)')
+    axs[2].plot(m[:, 0], m[:, 8], color=S2, label='servo axis 2 (body b×g)')
     for lim in (L.TVC_SERVO_MAX, -L.TVC_SERVO_MAX):
         axs[2].axhline(lim, color=INK, linestyle='--', linewidth=1.2)
     axs[2].set_ylim(-12.4, 12.4)
     axs[2].text(m[-1, 0], L.TVC_SERVO_MAX + 0.5, 'servo travel limit ', fontsize=8.5,
                 color=INK, fontweight='bold', va='bottom', ha='right')
+    roll_dps = m[-1, 16]
     style(axs[2], xlabel='time from entry (s)', ylabel='servo command (deg)',
-          title='both gimbal axes, one flight', gridaxis='both')
+          title=f'both gimbal axes, one flight — rolling {roll_dps:+.0f} deg/s',
+          gridaxis='both')
     axs[2].grid(alpha=0.7)
     axs[2].legend(loc='upper left', bbox_to_anchor=(0.015, 0.86))
 
-    fig.suptitle('Three dimensions: two TVC axes, one uncontrolled',
+    fig.suptitle('Three dimensions, two TVC axes, and an airframe that rolls',
                  fontsize=14, fontweight='bold', color=INK, x=0.035, ha='left')
-    fig.text(0.035, 0.918, 'the yaw axis is held at zero, so the two gimbal axes are '
-             'the whole attitude problem · entry azimuth and wind azimuth are drawn '
-             'independently per flight',
+    fig.text(0.035, 0.918, 'roll is uncontrolled at up to 90 deg/s, so the two gimbal '
+             'axes are BODY-FIXED and turn with the vehicle · entry azimuth, wind '
+             'azimuth and roll rate are drawn independently per flight',
              fontsize=9.5, color=INK2, ha='left')
     fig.tight_layout(rect=[0, 0, 1, 0.90])
     fig.savefig(f'{OUT}/fig8_three_axis.png', dpi=160)

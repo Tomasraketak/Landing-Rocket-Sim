@@ -62,6 +62,7 @@ in a 0.49 ms burst.
 | one axis, cascade + dynamic inversion + aero FF | 815 | 0.11 % |
 | one axis, `asin(x) ≈ x + x³/6` + vector guidance | 365 | 0.05 % |
 | **two axes, full vector form** | **215** | **0.03 %** |
+| **...plus roll: body gimbal basis + gyroscopic decoupling** | **~250** | **0.03 %** |
 
 Negligible either way. Note the nozzle deflection never exceeds 5°, where
 `asin(x) = x + x³/6` is accurate to better than 1e-5 rad — the library call is pure waste.
@@ -93,6 +94,12 @@ than covers the extra cross products.
 
 If your fusion board can only send Euler angles, you pay those 240 cycles back and the two-axis
 loop lands near 455 — still 0.06 % duty, still irrelevant. Send the vector.
+
+**A rolling airframe costs ~35 more cycles.** Building the gimbal basis from the body-fixed
+reference axis instead of from world x is the same arithmetic with a dot product in front of
+it, and the gyroscopic decoupling is one cross product and one dot product. Nothing else in the
+loop changes: the roll rate is split out of the measured rate with a dot product that was
+already there.
 
 Three things make the vector attitude loop cheap:
 
@@ -170,6 +177,14 @@ sensible use of the second core is isolation, not throughput.
     two-axis gimbal cannot produce a torque about the body axis, so a roll component in the
     rate feedback asks for something impossible — and the inversion answers with a deflection
     that does something else instead. One dot product and three multiply-subtracts.
+10c. **Build the gimbal basis from a BODY-FIXED reference axis, not from world x.** The servos
+    are bolted to the airframe. If it rolls at 90 °/s, a world-anchored basis is 90° out after
+    one second, and the failure is silent: no error signal, no divergence, just a vehicle
+    steering somewhere other than where it meant to. Carry a second unit vector on the wire, or
+    derive it from the quaternion if you already have one.
+10d. **Cancel the gyroscopic cross-coupling** with `(I_t − I_a)·ω_roll·(b × ω_t)`. One cross
+    product. Worth about half a point of landing rate at 0–90 °/s — real, cheap, and not a
+    rescue: the precession torque is only ~2 % of what the gimbal can produce.
 11. **Watch the FPU context-switch cost** if you run an RTOS: lazy FPU stacking on M33 adds
     latency to the first FP instruction after a context switch. Pin the control loop to one
     core and avoid switching inside it.

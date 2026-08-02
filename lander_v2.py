@@ -48,6 +48,12 @@ _CG_OFFSET = 0.0         # CG sits at the geometric centre -> I = m*L^2/12
 DIAMETER = 0.105
 AREA = math.pi * (DIAMETER / 2.0) ** 2
 
+# AXIAL (roll) inertia. A solid cylinder gives m*R^2/2, a thin shell m*R^2; a real
+# airframe is between. The smaller value is taken deliberately: the gyroscopic coupling
+# below scales with (I_transverse - I_axial), so under-estimating I_axial over-states
+# the coupling, which is the conservative direction.
+I_AXIAL_COEF = 0.5 * (DIAMETER / 2.0) ** 2      # I_axial = mass * this
+
 CD_AXIAL = 1.0           # axial force coefficient at zero angle of attack
 C_N_ALPHA = 2.0          # slender-body normal force slope, C_N = C_N_ALPHA * sin(alpha)
 
@@ -95,6 +101,19 @@ SIG_NOZ_BIAS = 0.30      # static nozzle/CG misalignment [deg of nozzle]
 SIG_WIND = 3.00          # steady wind [m/s]
 SIG_GUST = 1.20          # gust intensity [m/s]
 TAU_GUST = 0.60          # gust correlation time [s]
+
+# ROLL (the vehicle's "yaw" about its own long axis).
+#
+# There is no roll actuator yet -- fin control is future work -- so the airframe simply
+# rotates, at whatever rate it inherited from the ascent and separation. This models it
+# as a per-flight rate drawn uniformly over the stated range, in either direction, with a
+# random initial phase.
+#
+# Nothing in this model produces a roll torque: the gimbal moment is (-L*b) x F and the
+# aero moment is L_CP*(b x F_normal), and both are perpendicular to b by construction.
+# So the rate is CONSTANT through the whole burn, which is the conservative reading --
+# a real uncanted airframe has some skin-friction roll damping that would bleed it off.
+ROLL_RATE_MAX = 90.0     # deg/s, magnitude; U(0, ROLL_RATE_MAX) with a random sign
 # Sensor errors reflect the actual flight avionics: a fused baro + gyro + UWB + GPS +
 # accel + LiDAR solution running on a separate RP2350. The important consequence is that
 # ABSOLUTE ATTITUDE IS BOUNDED, not free-running: the estimate stays within ~1.5 deg of
@@ -124,19 +143,43 @@ IGN_DELAY_HI = 0.30
 # It is deliberately punishing and exists to show where the margin runs out -- an algorithm
 # that only works in profile 0 has no headroom for a real flight.
 #
+# Roll is in BOTH profiles, and column 16 is the peak rate rather than a sigma. It is a
+# property of the ENVIRONMENT the vehicle is specified to fly in, not a sensor error or a
+# manufacturing tolerance, so excluding it from the "design" profile would be describing a
+# vehicle nobody is going to launch. Profile 2 exists to price it: identical to profile 1
+# with the roll rate set to zero, so the cost of the rotating airframe is a subtraction
+# rather than an argument.
+#
 # Columns: isp, thrust level, dry mass, Cd, nozzle bias, wind, gust, gyro bias,
 #          gyro noise, alignment, alt bias, alt noise, vel noise, accel noise,
-#          attitude error, attitude noise
+#          attitude error, attitude noise, ROLL RATE (deg/s, peak not sigma)
 # ======================================================================
 DISP = np.array([
     [0.010, 0.020, 0.000, 0.000, 0.00, 0.0, 0.0, 0.00, 0.00, 0.0, 0.0, 0.0, 0.0, 0.0,
-     0.0, 0.0],
+     0.0, 0.0, ROLL_RATE_MAX],
     [SIG_ISP, SIG_FLEVEL, SIG_MDRY, SIG_CD, SIG_NOZ_BIAS, SIG_WIND, SIG_GUST,
      SIG_GYRO_BIAS, SIG_GYRO_NOISE, SIG_ALIGN, SIG_H_BIAS, SIG_H_NOISE,
-     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE],
+     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE, ROLL_RATE_MAX],
+    [SIG_ISP, SIG_FLEVEL, SIG_MDRY, SIG_CD, SIG_NOZ_BIAS, SIG_WIND, SIG_GUST,
+     SIG_GYRO_BIAS, SIG_GYRO_NOISE, SIG_ALIGN, SIG_H_BIAS, SIG_H_NOISE,
+     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE, 0.0],
+    # Profiles 3 and 4 are an ABLATION PAIR, not flight cases. They are profile 1 with
+    # the nozzle misalignment removed, with and without roll, and they exist to test one
+    # specific claim: that a rolling airframe lands slightly BETTER because the roll
+    # averages out a body-fixed nozzle bias. If that is the mechanism, the roll benefit
+    # must vanish when the bias does.
+    [SIG_ISP, SIG_FLEVEL, SIG_MDRY, SIG_CD, 0.0, SIG_WIND, SIG_GUST,
+     SIG_GYRO_BIAS, SIG_GYRO_NOISE, SIG_ALIGN, SIG_H_BIAS, SIG_H_NOISE,
+     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE, ROLL_RATE_MAX],
+    [SIG_ISP, SIG_FLEVEL, SIG_MDRY, SIG_CD, 0.0, SIG_WIND, SIG_GUST,
+     SIG_GYRO_BIAS, SIG_GYRO_NOISE, SIG_ALIGN, SIG_H_BIAS, SIG_H_NOISE,
+     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE, 0.0],
 ], dtype=np.float64)
-PROFILE_NAMES = ["motor-only (as the original: ignition delay + slight thrust variation)",
-                 "full (adds wind, gusts, mass/Cd, nozzle bias, sensor errors)"]
+PROFILE_NAMES = ["motor-only (ignition delay + slight thrust variation + roll)",
+                 "full (adds wind, gusts, mass/Cd, nozzle bias, sensor errors)",
+                 "full but NO ROLL (profile 1 with the airframe held in yaw)",
+                 "ablation: full, roll, NO nozzle bias",
+                 "ablation: full, no roll, NO nozzle bias"]
 
 # Terminal descent phase (stage 4+)
 H_TERM = 3.00            # altitude at which the terminal law starts contributing [m]
@@ -153,8 +196,8 @@ A_TERM_MAX = 70.0        # cap on commanded specific force [m/s^2]
 
 # Result array widths. `out` is one row per flight, `telem` one row per recorded
 # sample; both grew when the second horizontal axis arrived.
-N_OUT = 20
-N_TELEM = 16
+N_OUT = 21
+N_TELEM = 17
 
 # Landing gates
 GATE_VZ = 3.00
@@ -318,33 +361,48 @@ def guidance_dir(h, vx, vy, vz, mass, cd, dragcomp, pos_ctl, dx, dy,
 
 # ======================================================================
 # --- BODY FRAME -------------------------------------------------------
-# Attitude is carried as the body-axis unit vector b (the direction thrust pushes),
-# never as Euler angles. With the yaw axis pinned at zero the vehicle has exactly two
-# rotational degrees of freedom, and b captures both of them without a singularity.
+# Attitude is carried as TWO body-fixed unit vectors, never as Euler angles:
 #
-# The no-roll constraint is EXACT here, not an approximation: every torque in this
-# model (gimbal, aero normal force, aero damping) is perpendicular to b, so
-#     d(omega . b)/dt = (tau/I) . b + omega . (omega x b) = 0,
-# and a body that starts with no roll rate keeps none. That is what lets a two-axis
-# gimbal control the full attitude.
+#   b   the thrust axis (the direction thrust pushes the vehicle)
+#   g   a transverse reference axis, perpendicular to b, fixed IN THE AIRFRAME
+#
+# b alone was enough while the vehicle could not roll. It is not enough now. The two
+# gimbal servos are bolted to the airframe, so when the airframe rotates about its own
+# long axis the servo axes rotate with it, and a controller that assumed they were
+# anchored to the world would steer into the wrong pair of channels -- smoothly, and
+# with no symptom other than a landing in the wrong place. g is what pins them down.
+#
+# There is still no roll ACTUATOR. Nothing in this model produces a roll torque (the
+# gimbal moment is (-L*b) x F and the aero moment is L_CP*(b x F_normal), both
+# perpendicular to b), so the roll rate is whatever the vehicle arrived with and it
+# stays that way for the whole burn. What roll does do is couple the two transverse
+# channels gyroscopically -- see the plant.
 # ======================================================================
 @njit(cache=True, inline='always')
-def gimbal_basis(bx, by, bz):
-    """Orthonormal basis (u1, u2) of the plane perpendicular to the body axis.
+def gimbal_basis(bx, by, bz, gx, gy, gz):
+    """Orthonormal basis (u1, u2) of the plane perpendicular to the thrust axis.
 
-    u1 is the perpendicular direction whose azimuth is +x and u2 completes the frame
-    right-handed, so with yaw fixed these are the axes the two gimbal servos act in.
-    At zero tilt u1 = x and u2 = y; for a tilt purely in x it reduces exactly to the
-    planar case, which is what makes the 2-D results reproducible by zeroing one
-    channel.
+    u1 is g made exactly perpendicular to b, u2 completes the frame right-handed.
+    These are the two axes the gimbal servos act in, and because g is body-fixed they
+    rotate with the airframe -- which is the whole point.
+
+    With no roll and g starting along +x this reduces to the previous definition (the
+    perpendicular direction whose azimuth is +x), so the planar and non-rolling results
+    are unchanged.
     """
-    ax = 1.0 - bx * bx
-    ay = -bx * by
-    az = -bx * bz
+    d = gx * bx + gy * by + gz * bz
+    ax = gx - d * bx
+    ay = gy - d * by
+    az = gz - d * bz
     n = math.sqrt(ax * ax + ay * ay + az * az)
-    if n < 1e-6:                      # body axis along +-x: use the y projection
-        ax, ay, az = -by * bx, 1.0 - by * by, -by * bz
+    if n < 1e-6:
+        # g has collapsed onto b, which cannot happen in flight but can happen to a
+        # caller passing garbage. Fall back to the world-x projection.
+        ax, ay, az = 1.0 - bx * bx, -bx * by, -bx * bz
         n = math.sqrt(ax * ax + ay * ay + az * az)
+        if n < 1e-6:
+            ax, ay, az, n = -by * bx, 1.0 - by * by, -by * bz, 1.0
+            n = math.sqrt(ax * ax + ay * ay + az * az)
     u1x, u1y, u1z = ax / n, ay / n, az / n
     return (u1x, u1y, u1z,
             by * u1z - bz * u1y,      # u2 = b x u1
@@ -731,6 +789,7 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     d_an = DISP[profile, 13]
     d_att = DISP[profile, 14]
     d_attn = DISP[profile, 15]
+    d_roll = DISP[profile, 16]
 
     isp_s = 1.0 + d_isp * np.random.normal()       # total-impulse scale (grain energy)
     flev_s = 1.0 + d_flev * np.random.normal()      # burn-RATE scale (grain temperature)
@@ -750,6 +809,12 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     R2 = 0.7071067811865476
     ent_az = 2.0 * math.pi * np.random.random()     # azimuth of the entry velocity
     wind_az = 2.0 * math.pi * np.random.random()    # azimuth of the steady wind
+    # Roll: a rate the vehicle inherited, in either direction, plus the phase it
+    # happened to be at when guidance took over. Neither is controllable yet.
+    roll_rate = math.radians(d_roll * np.random.random())
+    if np.random.random() < 0.5:
+        roll_rate = -roll_rate
+    roll_ph0 = 2.0 * math.pi * np.random.random()
     noz_b1 = math.radians(d_noz * R2 * np.random.normal())
     noz_b2 = math.radians(d_noz * R2 * np.random.normal())
     wind_mag = d_wind * np.random.normal()
@@ -799,6 +864,10 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     # to cover the delay SPREAD (+/-0.1 s) rather than the worst case (0.3 s), which is
     # what forces the early clamping that wastes 20-35 m/s of grain impulse.
     use_altign = (opts & 64) != 0
+    # OPT_NOGYRO: switch OFF the gyroscopic decoupling feedforward, so the cost of the
+    # spin can be measured against the cost of not compensating for it. The term is on
+    # by default; this exists to price it rather than to assume it.
+    no_gyroff = (opts & 128) != 0
     use_cmdff = (opts & 1) != 0
     use_terminal = (opts & 2) != 0
     use_margin = (opts & 4) != 0
@@ -828,11 +897,21 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     r_x, r_y, r_z = -(vx - wind_mx), -(vy - wind_my), -vz
     r_n = math.sqrt(r_x * r_x + r_y * r_y + r_z * r_z)
     bx, by, bz = r_x / r_n, r_y / r_n, r_z / r_n
-    wx, wy, wz = 0.0, 0.0, 0.0
+    # Body-fixed transverse reference axis, at a random roll phase. Built by taking the
+    # world-x projection perpendicular to b and rotating it through roll_ph0 about b.
+    p1x, p1y, p1z, p2x, p2y, p2z = gimbal_basis(bx, by, bz, 1.0, 0.0, 0.0)
+    cph, sph = math.cos(roll_ph0), math.sin(roll_ph0)
+    gx = p1x * cph + p2x * sph
+    gy = p1y * cph + p2y * sph
+    gz = p1z * cph + p2z * sph
+    # Angular velocity now has a component ALONG b -- the roll rate -- which the gimbal
+    # cannot touch. The transverse part is what the attitude loop controls.
+    wx, wy, wz = roll_rate * bx, roll_rate * by, roll_rate * bz
     xi = 0.0
 
     # ---- estimator ----
     bex, bey, bez = bx, by, bz
+    gex, gey, gez = gx, gy, gz
     xi_est = 0.0
     t_est_thrust = 0.0
     a_axial_f = 0.0
@@ -955,7 +1034,7 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         # attitude and gyro errors are expressed in. A gyro bias is fixed in the BODY,
         # so putting its components here (rather than in inertial axes) is what makes
         # it behave like a real bias.
-        u1x, u1y, u1z, u2x, u2y, u2z = gimbal_basis(bx, by, bz)
+        u1x, u1y, u1z, u2x, u2y, u2z = gimbal_basis(bx, by, bz, gx, gy, gz)
 
         gn1 = math.radians(d_gyn * R2 * np.random.normal())
         gn2 = math.radians(d_gyn * R2 * np.random.normal())
@@ -977,6 +1056,19 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         bez = bz + ae1 * u1z + ae2 * u2z
         b_en = math.sqrt(bex * bex + bey * bey + bez * bez)
         bex, bey, bez = bex / b_en, bey / b_en, bez / b_en
+        # The same small rotation carries the reference axis, so the estimated body
+        # frame stays a frame: g_est = g + eps x g with eps = ae2*u1 - ae1*u2, the
+        # rotation vector that tilts b by (ae1, ae2). Getting this wrong would show up
+        # as a roll-phase error, which is exactly the failure the reference axis exists
+        # to prevent.
+        epx = ae2 * u1x - ae1 * u2x
+        epy = ae2 * u1y - ae1 * u2y
+        epz = ae2 * u1z - ae1 * u2z
+        gex = gx + (epy * gz - epz * gy)
+        gey = gy + (epz * gx - epx * gz)
+        gez = gz + (epx * gy - epy * gx)
+        g_en = math.sqrt(gex * gex + gey * gey + gez * gez)
+        gex, gey, gez = gex / g_en, gey / g_en, gez / g_en
 
         h_est = h + h_bias + d_hn * np.random.normal()
         vz_est = vz + d_vn * np.random.normal()
@@ -1119,8 +1211,19 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
                 e_sc = e_ang / e_sin
                 eex, eey, eez = eex * e_sc, eey * e_sc, eez * e_sc
 
-            # gimbal axes as the CONTROLLER sees them (from the estimate, not the truth)
-            c1x, c1y, c1z, c2x, c2y, c2z = gimbal_basis(bex, bey, bez)
+            # gimbal axes as the CONTROLLER sees them (from the estimate, not the
+            # truth), and now from the estimated BODY frame rather than from world x --
+            # they rotate with the airframe
+            c1x, c1y, c1z, c2x, c2y, c2z = gimbal_basis(bex, bey, bez, gex, gey, gez)
+
+            # Split the measured rate into roll and transverse. The gimbal produces no
+            # torque about b, so feeding a roll rate into the rate loop would ask for
+            # something impossible and the inversion would answer with a deflection that
+            # does something else instead.
+            w_roll = gyx * bex + gyy * bey + gyz * bez
+            gtx = gyx - w_roll * bex
+            gty = gyy - w_roll * bey
+            gtz = gyz - w_roll * bez
 
             I_pitch = mass * (L_BODY * L_BODY / 12.0 + _CG_OFFSET * _CG_OFFSET)
             # aero cancellation from the ESTIMATED state, same arm as the plant.
@@ -1150,9 +1253,9 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
                     ocx += offx * sc_ff
                     ocy += offy * sc_ff
                     ocz += offz * sc_ff
-                arx = k_rate * (ocx - gyx)
-                ary = k_rate * (ocy - gyy)
-                arz = k_rate * (ocz - gyz)
+                arx = k_rate * (ocx - gtx)
+                ary = k_rate * (ocy - gty)
+                arz = k_rate * (ocz - gtz)
                 if use_cmdff:
                     arx += afx * sc_af
                     ary += afy * sc_af
@@ -1160,6 +1263,22 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
                 trx = I_pitch * arx - tafx
                 trqy = I_pitch * ary - tafy
                 trqz = I_pitch * arz - tafz
+                # ---- gyroscopic decoupling ----
+                # A spinning airframe turns a demand on one gimbal channel into a
+                # response on the other. For an axisymmetric body Euler's equations give
+                #     I_t * dw_t/dt = tau_t - (I_t - I_a) * w_roll * (b x w_t)
+                # so the cross-axis term is known exactly from quantities already in
+                # hand, and cancelling it costs one cross product.
+                #
+                # Keep it in proportion. This is a cross-axis rate feedback of gain
+                # ~1.5 rad/s at 90 deg/s against a 9 rad/s loop bandwidth, and the
+                # precession torque is ~2 % of what the gimbal can produce. Measured
+                # with OPT_NOGYRO the term is worth +0.45 points overall and ~+1.0
+                # between 45 and 75 deg/s: cheap, correctly signed, and not a rescue.
+                gyk = 0.0 if no_gyroff else (I_pitch - mass * I_AXIAL_COEF) * w_roll
+                trx += gyk * (bey * gtz - bez * gty)
+                trqy += gyk * (bez * gtx - bex * gtz)
+                trqz += gyk * (bex * gty - bey * gtx)
                 # Dynamic inversion, in vector form. The gimbal produces
                 #   tau = -L * T * (b x s),   s = the nozzle deflection, perpendicular to b
                 # and since s is perpendicular to b that inverts EXACTLY to
@@ -1176,9 +1295,9 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
             else:
                 # ---- original single-loop PID, now on the error VECTOR ----
                 if use_gyro_d:
-                    dtx = kd * (offx * sc_ff - gyx)
-                    dty = kd * (offy * sc_ff - gyy)
-                    dtz = kd * (offz * sc_ff - gyz)
+                    dtx = kd * (offx * sc_ff - gtx)
+                    dty = kd * (offy * sc_ff - gty)
+                    dtz = kd * (offz * sc_ff - gtz)
                 else:
                     dtx = kd * (eex - pex) / dt_c
                     dty = kd * (eey - pey) / dt_c
@@ -1300,7 +1419,7 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         # ---------------- forces and moments (all vectors) ----------------
         # True gimbal axes. The controller worked in its own estimate of this frame;
         # the nozzle actually deflects in this one.
-        p1x, p1y, p1z, p2x, p2y, p2z = gimbal_basis(bx, by, bz)
+        p1x, p1y, p1z, p2x, p2y, p2z = gimbal_basis(bx, by, bz, gx, gy, gz)
         d1 = math.radians(tvc1_pos / TVC_RATIO) + noz_b1
         d2 = math.radians(tvc2_pos / TVC_RATIO) + noz_b2
         sd1, sd2 = math.sin(d1), math.sin(d2)
@@ -1336,10 +1455,16 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
             f_az = f_axial * bz + fnk * (ahz - ca * bz)
             # moment = L_CP * (b x F_normal); the axial part contributes nothing.
             # physically scaled damping (was a magic 0.1*|v|*I, ~10x too large)
+            # Damping acts on the TRANSVERSE rate only. It comes from the fins seeing a
+            # local angle of attack as the body pitches; rolling about the long axis
+            # presents them with none, so an uncanted airframe has almost no aero roll
+            # damping. Applying the transverse coefficient to the roll axis would quietly
+            # brake the spin and flatter the controller.
             c_damp = 0.5 * RHO * v_rel * AREA * C_N_ALPHA * L_CP * L_CP
-            tax = L_CP * fnk * (by * ahz - bz * ahy) - c_damp * wx
-            tay = L_CP * fnk * (bz * ahx - bx * ahz) - c_damp * wy
-            taz = L_CP * fnk * (bx * ahy - by * ahx) - c_damp * wz
+            wr_t = wx * bx + wy * by + wz * bz
+            tax = L_CP * fnk * (by * ahz - bz * ahy) - c_damp * (wx - wr_t * bx)
+            tay = L_CP * fnk * (bz * ahx - bx * ahz) - c_damp * (wy - wr_t * by)
+            taz = L_CP * fnk * (bx * ahy - by * ahx) - c_damp * (wz - wr_t * bz)
 
         f_tx, f_ty, f_tz = thrust * tdx, thrust * tdy, thrust * tdz
         # gimbal moment = (-L*b) x F = -L*T*(b x s): perpendicular to b, so it cannot
@@ -1349,12 +1474,32 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         ttz = -L_GIMBAL * thrust * (bx * sy - by * sx)
 
         I_pitch = mass * (L_BODY * L_BODY / 12.0 + _CG_OFFSET * _CG_OFFSET)
+        I_axial = mass * I_AXIAL_COEF
         ax = (f_tx + f_ax) / mass
         ay = (f_ty + f_ay) / mass
         az = (f_tz + f_az) / mass - G
-        alx = (ttx + tax) / I_pitch
-        aly = (tty + tay) / I_pitch
-        alz = (ttz + taz) / I_pitch
+
+        # ---- rotational dynamics, now with a roll degree of freedom ----
+        # Euler for an axisymmetric body, I*dw/dt + w x (I w) = tau. Splitting w into a
+        # roll part w_r*b and a transverse part w_t, the cross term collapses to
+        #     w x (I w) = (I_t - I_a) * w_r * (b x w_t)
+        # so the whole gyroscopic effect is one cross product. It is a real torque, not a
+        # modelling artefact: it is why a spinning body precesses instead of responding
+        # in the plane it was pushed in.
+        #
+        # No modelled torque has a component along b, so the roll rate is constant. Both
+        # facts are checked in tools/verify_3d.py.
+        w_r = wx * bx + wy * by + wz * bz
+        wtx, wty, wtz = wx - w_r * bx, wy - w_r * by, wz - w_r * bz
+        gyk = (I_pitch - I_axial) * w_r
+        tot_x = ttx + tax - gyk * (by * wtz - bz * wty)
+        tot_y = tty + tay - gyk * (bz * wtx - bx * wtz)
+        tot_z = ttz + taz - gyk * (bx * wty - by * wtx)
+        # transverse components accelerate against I_t, the roll component against I_a
+        tr_r = tot_x * bx + tot_y * by + tot_z * bz
+        alx = (tot_x - tr_r * bx) / I_pitch + tr_r * bx / I_axial
+        aly = (tot_y - tr_r * by) / I_pitch + tr_r * by / I_axial
+        alz = (tot_z - tr_r * bz) / I_pitch + tr_r * bz / I_axial
 
         # body-axial specific force, as an accelerometer strapped to the axis would see it
         a_axial_true = ((f_tx + f_ax) * bx + (f_ty + f_ay) * by + (f_tz + f_az) * bz)
@@ -1391,18 +1536,29 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         wz += alz * dt_s
         pos_x += vx * dt_s
         pos_y += vy * dt_s
-        # b advances by the rotation w carries it through: db/dt = w x b. Renormalising
-        # and re-projecting w perpendicular to b each step holds the two invariants the
-        # continuous system has exactly -- |b| = 1, and no roll rate.
+        # Both body axes advance by the rotation w carries them through: db/dt = w x b
+        # and dg/dt = w x g. The roll rate is no longer projected out of w -- it is a
+        # real degree of freedom now, and g is what tracks where it has taken the
+        # airframe.
         nbx = bx + (wy * bz - wz * by) * dt_s
         nby = by + (wz * bx - wx * bz) * dt_s
         nbz = bz + (wx * by - wy * bx) * dt_s
+        ngx = gx + (wy * gz - wz * gy) * dt_s
+        ngy = gy + (wz * gx - wx * gz) * dt_s
+        ngz = gz + (wx * gy - wy * gx) * dt_s
         b_n = math.sqrt(nbx * nbx + nby * nby + nbz * nbz)
         bx, by, bz = nbx / b_n, nby / b_n, nbz / b_n
-        w_dot_b = wx * bx + wy * by + wz * bz
-        wx -= w_dot_b * bx
-        wy -= w_dot_b * by
-        wz -= w_dot_b * bz
+        # Re-orthogonalise g against b and renormalise. Integrating two unit vectors
+        # independently lets the frame shear; a Gram-Schmidt step each tick keeps it a
+        # frame, which is the discrete stand-in for the constraints the continuous
+        # rotation preserves for free.
+        gd = ngx * bx + ngy * by + ngz * bz
+        ngx -= gd * bx
+        ngy -= gd * by
+        ngz -= gd * bz
+        g_n = math.sqrt(ngx * ngx + ngy * ngy + ngz * ngz)
+        if g_n > 1e-9:
+            gx, gy, gz = ngx / g_n, ngy / g_n, ngz / g_n
 
         if touchdown:
             h = 0.0
@@ -1446,6 +1602,7 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
             telem[n_tel, 13] = pos_y
             telem[n_tel, 14] = xi
             telem[n_tel, 15] = math.degrees(math.atan2(by, bx))
+            telem[n_tel, 16] = math.degrees(wx * bx + wy * by + wz * bz)   # roll rate
             n_tel += 1
 
         t_total += DT_PHYS
@@ -1458,11 +1615,18 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     # so the landing gates mean the same thing they did in the plane: how far from
     # upright, and how fast it is turning -- in any azimuth, not just one.
     tilt_deg = math.degrees(math.acos(clampf(bz, -1.0, 1.0)))
-    om_deg = math.degrees(math.sqrt(wx * wx + wy * wy + wz * wz))
+    # The rate gate scores the TRANSVERSE rate. Roll is an uncontrolled inherited spin,
+    # not an attitude-control failure, and there is no actuator for it until the fins
+    # arrive -- scoring it would grade the vehicle on something the guidance cannot
+    # affect. It is reported separately so it is still visible.
+    w_r_f = wx * bx + wy * by + wz * bz
+    wtxf, wtyf, wtzf = wx - w_r_f * bx, wy - w_r_f * by, wz - w_r_f * bz
+    om_deg = math.degrees(math.sqrt(wtxf * wtxf + wtyf * wtyf + wtzf * wtzf))
+    roll_deg = math.degrees(w_r_f)
     return (h, vx, vy, vz, tilt_deg, om_deg, pos_x, pos_y,
             h_ign_actual, h_cmd, xi, 1.0 if prop_out else 0.0,
             1.0 if landed else 0.0, n_tel,
-            dv_raw, dv_clamp, dv_tilt, dv_grav, dv_aero, vz_ign, dv_coast)
+            dv_raw, dv_clamp, dv_tilt, dv_grav, dv_aero, vz_ign, dv_coast, roll_deg)
 
 
 # ======================================================================
@@ -1490,7 +1654,7 @@ def run_mc(stage, vx_arr, vz_arr, seeds, kp, ki, kd, omega_n, zeta, ki_att, opts
         if wn_i > WN_MAX:
             wn_i = WN_MAX
         (h, vx, vy, vz, th, om, px, py, h_ign, h_cmd, xi, pout, landed, _,
-         dv_raw, dv_clamp, dv_tilt, dv_grav, dv_aero, vz_ign, dv_coast) = fly(
+         dv_raw, dv_clamp, dv_tilt, dv_grav, dv_aero, vz_ign, dv_coast, roll) = fly(
             stage, seeds[i], vx_arr[i], vz_arr[i], kp, ki, kd,
             wn_i, zeta, ki_att, opts, ff_arm_scale, honest, profile, False, dummy)
         out[i, 0] = h
@@ -1515,6 +1679,7 @@ def run_mc(stage, vx_arr, vz_arr, seeds, kp, ki, kd, omega_n, zeta, ki_att, opts
         out[i, 17] = dv_coast
         out[i, 18] = vx
         out[i, 19] = vy
+        out[i, 20] = roll
 
 
 def score(out):
@@ -1596,6 +1761,7 @@ N_STAGES = len(STAGE_NAMES)
 OPT_CMDFF, OPT_TERMINAL, OPT_MARGIN, OPT_POSCTL, OPT_WINDTRIM = 1, 2, 4, 8, 16
 OPT_GYROD = 32
 OPT_ALTIGN = 64
+OPT_NOGYRO = 128
 
 
 def tune_cascade(vx_a, vz_a, seeds, kp, ki, kd, profile):

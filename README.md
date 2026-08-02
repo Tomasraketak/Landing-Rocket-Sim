@@ -3,8 +3,9 @@
 Monte Carlo simulation and guidance development for a **thrust-vector-controlled model
 rocket that lands propulsively** — a hoverslam / "suicide burn".
 
-Full **three-dimensional** flight: two TVC axes, position and velocity in x, y and z,
-attitude carried as a body-axis unit vector. The roll axis is unactuated and held at zero.
+Full **three-dimensional** flight: two TVC axes, position and velocity in x, y and z, attitude
+carried as two body-fixed unit vectors. The airframe **rolls**, at up to 90 °/s, with no
+actuator to stop it.
 
 Author: Tomas Michal · Project: Space Carrots RL Lander Physics Suite
 
@@ -39,13 +40,28 @@ Three consequences drive the whole design:
 | TVC | two axes, ±5° nozzle via ±10° servo, 2:1 linkage |
 | clamp range | 10 % – 100 % of axial thrust |
 
-**Two gimbal axes, three rotational degrees of freedom.** The nozzle deflects about two
-perpendicular axes; roll about the vehicle's own long axis is not actuated. Holding it at
-zero is not a convenient fiction — every torque in the model (gimbal, aero normal force, aero
-damping) is perpendicular to the body axis, so
-`d(ω·b)/dt = (τ/I)·b + ω·(ω×b) = 0` and a vehicle that starts with no roll rate never
-acquires one. Two axes are then enough for the whole attitude problem. A real airframe that
-*does* roll — canted fin, leftover ascent spin — is outside what this models.
+**Two gimbal axes, three rotational degrees of freedom, and the third one spins.** The nozzle
+deflects about two perpendicular axes. Roll about the vehicle's own long axis has **no
+actuator** — fin control is future work — so the airframe simply rotates at whatever rate it
+inherited from ascent and separation, modelled as U(0, 90) °/s in either direction.
+
+Nothing here produces a roll torque (the gimbal moment is `(−L·b) × F`, the aero moment is
+`L_CP·(b × F_n)`, both perpendicular to the body axis), so that rate is **constant for the
+whole burn** — the conservative reading, since a real uncanted airframe has some
+skin-friction roll damping.
+
+Two consequences, both handled:
+
+- **the servo axes rotate with the vehicle.** They are bolted to it. A controller that
+  assumed they were anchored to the world would steer into the wrong mixture of channels —
+  smoothly, with no symptom but a landing in the wrong place. Attitude is therefore carried as
+  *two* body-fixed unit vectors: the thrust axis `b` and a transverse reference axis `g` that
+  marks the roll orientation.
+- **the spin couples the two channels gyroscopically**, and the attitude loop cancels that
+  with one cross product.
+
+Measured, roll costs **nothing**: 90.45 % with it against 89.44 % without, on 2880 scenarios
+each. See [RESULTS.md](RESULTS.md#what-the-rolling-airframe-costs).
 
 ## The problem
 
@@ -84,10 +100,10 @@ misalignment, and the flight sensor error budget.
 
 | control configuration | design | full | p95 tilt | p95 \|v_h\| |
 |---|---|---|---|---|
-| single-loop PID, D from d(err)/dt | 72.3 % | 1.3 % | 14.7° / 64.4° | 1.21 / 5.71 |
-| single-loop PID, **D from the gyro** | 88.2 % | 75.6 % | 9.4° / 11.4° | 0.81 / 1.31 |
-| cascade + dynamic inversion | 94.0 % | 89.5 % | 4.0° / 6.8° | 0.29 / 0.74 |
-| **cascade + planner + altitude ignition** | **94.6 %** | **90.1 %** | 3.6° / 5.8° | 0.22 / 0.73 |
+| single-loop PID, D from d(err)/dt | 72.2 % | 1.5 % | 15.0° / 63.8° | 1.15 / 5.53 |
+| single-loop PID, **D from the gyro** | 88.9 % | 74.6 % | 9.4° / 11.2° | 0.74 / 1.29 |
+| cascade + dynamic inversion | 93.7 % | 90.0 % | 3.9° / 6.1° | 0.27 / 0.69 |
+| **cascade + planner + altitude ignition** | **94.7 %** | **90.5 %** | 3.7° / 6.0° | 0.22 / 0.68 |
 
 ![What each control change is worth](figures/fig2_controller_comparison.png)
 
@@ -95,14 +111,14 @@ misalignment, and the flight sensor error budget.
 lines.** Computing D as `(theta_err - prev_err)/dt` differentiates a *noisy attitude
 estimate*: 0.1° of attitude noise at 200 Hz injects ~0.35 rad/s into the D path, which after
 the ×10 servo scaling saturates the actuator. Under the full sensor budget that collapses the
-loop to 1.3 % with a 95th-percentile tilt of 64° — the vehicle tumbles. The gyro rate is
-already measured; using it costs nothing and recovers **1.3 % → 75.6 %**.
+loop to 1.5 % with a 95th-percentile tilt of 64° — the vehicle tumbles. The gyro rate is
+already measured; using it costs nothing and recovers **1.5 % → 74.6 %**.
 
 In three dimensions the failure is worse than in the plane, because the differentiated noise
 enters both channels independently and the gate is on the *total* tilt: two half-sized errors
 add in quadrature rather than staying in one plane.
 
-The cascade then adds **75.6 % → 89.5 %** and halves attitude error again.
+The cascade then adds **74.6 % → 90.0 %** and halves attitude error again.
 
 ### Where the vehicle actually touches down
 
@@ -126,26 +142,26 @@ Success is essentially flat from 20 to 45 m/s and then falls off a cliff:
 
 | entry \|Vz\| at 85 m | design | full | p95 \|vz\| (full) | clamp waste | burnout | ignition |
 |---|---|---|---|---|---|---|
-| 20 m/s | 99.7 % | 91.1 % | 2.1 m/s | 41.3 m/s | 34 % | 21.9 m |
-| 25 m/s | 99.4 % | 93.6 % | 2.1 m/s | 38.9 | 42 % | 23.6 m |
-| 30 m/s | 100.0 % | 95.0 % | 2.4 m/s | 36.9 | 50 % | 25.9 m |
-| 35 m/s | 100.0 % | 95.6 % | 2.3 m/s | 34.8 | 63 % | 28.5 m |
-| 40 m/s | 100.0 % | 97.8 % | 2.3 m/s | 31.6 | 69 % | 31.3 m |
-| 45 m/s | 100.0 % | 96.4 % | 2.5 m/s | 28.5 | 79 % | 34.8 m |
-| 50 m/s | 91.4 % | 85.8 % | 5.2 m/s | 25.9 | 91 % | 38.6 m |
-| 55 m/s | 66.1 % | 65.8 % | 9.4 m/s | 22.5 | 95 % | 42.8 m |
+| 20 m/s | 100.0 % | 95.8 % | 2.2 m/s | 41.4 m/s | 39 % | 22.1 m |
+| 25 m/s | 99.7 % | 93.9 % | 2.2 m/s | 39.0 | 43 % | 24.0 m |
+| 30 m/s | 100.0 % | 98.1 % | 2.3 m/s | 37.0 | 51 % | 26.0 m |
+| 35 m/s | 100.0 % | 95.3 % | 2.3 m/s | 34.8 | 58 % | 28.4 m |
+| 40 m/s | 100.0 % | 96.4 % | 2.3 m/s | 31.7 | 68 % | 31.5 m |
+| 45 m/s | 99.7 % | 94.2 % | 2.5 m/s | 28.5 | 81 % | 34.9 m |
+| 50 m/s | 92.2 % | 87.5 % | 5.2 m/s | 25.9 | 89 % | 38.3 m |
+| 55 m/s | 66.1 % | 62.5 % | 9.6 m/s | 22.5 | 93 % | 42.9 m |
 
 **The whole 20–45 m/s band is a solved problem** — 99.4–100 % under design dispersions. Only
 the top two rows fall away, and they fall for one reason: clamp waste has dropped to ~22 m/s,
-burnout-before-touchdown has climbed to 95 %, and the grain simply runs out before the
+burnout-before-touchdown has climbed to 93 %, and the grain simply runs out before the
 velocity does.
 
 The low end is cheap, not marginal: at 20 m/s the vehicle throws away 41 m/s of impulse it
-never needs and still lands 99.7 % of the time.
+never needs and still lands 100 % of the time under design dispersions.
 
 **Horizontal entry speed is not free, and only 3-D shows it.** Under design dispersions it
-barely matters (93–96 % flat across 0–15 m/s), which is what the planar model reported. Under
-full dispersions it drops from 93 % at 0 m/s to **79 % at 15 m/s** — because entry azimuth and
+barely matters (93–98 % across 0–15 m/s), which is what the planar model reported. Under
+full dispersions it drops to **82.5 % at 15 m/s** — because entry azimuth and
 wind azimuth are now drawn independently, so the vehicle can be asked to kill 15 m/s of drift
 in one direction while the wind pushes it in another. A planar model cannot represent that
 geometry at all: there, wind and entry velocity are always collinear. Keep entry drift below
@@ -199,8 +215,10 @@ entry (lower deployment, more drag, a drogue) — not a guidance change.
 
 Ground tracks radiate in every azimuth because entry and wind directions are drawn per
 flight. The middle panel is the attitude excursion seen looking down the vehicle's own axis —
-a 2-D path inside a circular gate, which is what the attitude problem actually is once roll is
-removed. The right panel shows both gimbal channels working the same flight.
+a 2-D path inside a circular gate, which is what the attitude problem is once roll is split
+off. The right panel shows both gimbal channels on one rolling flight: the demand migrates
+between them as the airframe turns underneath, which is exactly what the body-fixed gimbal
+basis exists to track.
 
 ---
 
@@ -215,12 +233,14 @@ Everything is a vector; there are no Euler angles anywhere in the loop. `b` is t
 unit vector, `û` the commanded thrust direction, `ω` the measured rate.
 
 ```
+ω_roll = ω·b                                ← the spin, uncontrollable
+ω_t    = ω − ω_roll·b                       ← the part the gimbal can reach
 e      = asin|b × û| · (b × û)/|b × û|      ← attitude error as a ROTATION VECTOR
 k_rate = 2·ζ·ω_n
 k_th   = ω_n / (2ζ)
 ω_cmd  = k_th · e
-α_req  = k_rate · (ω_cmd − ω_gyro)
-τ_req  = I·α_req − τ_aero_estimate
+α_req  = k_rate · (ω_cmd − ω_t)
+τ_req  = I·α_req − τ_aero + (I_t−I_a)·ω_roll·(b × ω_t)   ← gyroscopic decoupling
 s      = (b × τ_req) / (T_est · L_gimbal)   ← dynamic inversion, exact
 δ₁, δ₂ = s·u₁, s·u₂                          ← the two servo commands
 ```
@@ -231,9 +251,16 @@ gimbal lock — and because it is perpendicular to `b` by construction, the loop
 command a roll it has no way to produce.
 
 `u₁` and `u₂` are the two gimbal axes: an orthonormal basis of the plane perpendicular to `b`,
-anchored so `u₁` has azimuth +x. With no roll these are fixed directions in the airframe, so
-each one is a physical servo, and the projection onto them is exact rather than a small-angle
-mapping.
+built by orthogonalising the **body-fixed** reference axis `g` against `b`. Because `g` turns
+with the airframe, so do they — which is what a bolted-on servo actually does. The projection
+onto them is exact rather than a small-angle mapping.
+
+The roll rate is split out and **not** fed to the rate loop: the gimbal cannot make a torque
+about the body axis, so asking it to would produce a deflection that does something else
+instead. It is used for the gyroscopic feedforward instead, which cancels the cross-axis
+coupling a spin creates. Keep that term in proportion — the precession torque is ~2 % of what
+the gimbal can produce, and cancelling it is worth +0.45 points, concentrated between 45 and
+75 °/s.
 
 Closing that loop gives `ω_n² = k_rate·k_th` and `2ζω_n = k_rate`, so the two knobs are
 **bandwidth and damping ratio** — physically meaningful and transferable to hardware. Both
@@ -406,9 +433,15 @@ rather than assumed. Full derivations and numbers in
   than a fitted constant.
 - **Coupled drag** in the descent predictor; a decoupled 1-D law over-predicts horizontal
   velocity at ignition by up to 9 %.
-- **Full 3-D rigid-body rotation** with the roll axis constrained, integrated as
-  `dω/dt = τ/I` and `db/dt = ω × b` with `b` renormalised and `ω` re-projected perpendicular
-  to it each step, so both invariants hold exactly rather than drifting.
+- **Full 3-D rigid-body rotation including roll**, integrated as Euler's equations for an
+  axisymmetric body — transverse components against `I_t`, the roll component against `I_a`,
+  with the gyroscopic term `(I_t − I_a)·ω_roll·(b × ω_t)`. Both body axes advance as
+  `db/dt = ω × b`, `dg/dt = ω × g`, with `g` re-orthogonalised against `b` and both
+  renormalised each step so the frame stays a frame.
+- **Aero damping acts on the transverse rate only.** It comes from the fins seeing a local
+  angle of attack as the body pitches; rolling about the long axis presents them with none, so
+  an uncanted airframe has almost no aero roll damping. Applying the transverse coefficient to
+  the roll axis would quietly brake the spin and flatter the controller.
 - **Disturbances are horizontal vectors**, not scalars: wind, gusts, nozzle misalignment, gyro
   bias and attitude error all have an independently drawn azimuth. Per-axis sigmas are divided
   by √2 so the total magnitude keeps the specified variance.
@@ -434,12 +467,14 @@ capped by the same impulse limit rather than by the controller.
 
 ## Known limitations
 
-- **Roll is assumed to be zero, and is not actuated.** That is self-consistent inside this
-  model — every torque here is perpendicular to the body axis — but a real airframe with a
-  canted fin or leftover ascent spin will roll, and neither the simulation nor the flight code
-  has any way to correct it. Worse, a rolling body turns the two gimbal axes underneath the
-  controller, so the channels smear into each other. Check for roll on the vehicle before
-  trusting any of these numbers.
+- **Roll is flown but not controlled.** The airframe spins at up to 90 °/s and the guidance
+  handles it — the gimbal axes track the airframe and the gyroscopic coupling is cancelled —
+  but nothing can change the rate. Fin control is future work. A vehicle arriving with more
+  than 90 °/s is outside what has been tested, and one that is *accelerating* in roll (a
+  canted fin, say) is outside what is modelled at all: the model has no roll torque in it.
+- **Roll damping is set to zero**, which holds the spin at its entry value for the whole burn.
+  Real skin friction would bleed some off, so this is the pessimistic choice, but it has not
+  been calibrated against a measurement.
 - The gates score velocity and attitude, not **landing position**. ZEM/ZEV position control
   is implemented (`OPT_POSCTL`) but off by default: it costs vertical margin for something
   the gates do not measure.
