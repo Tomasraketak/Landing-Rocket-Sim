@@ -1,9 +1,142 @@
 # Measured results
 
+> ## ⚠️ THE MEASURED MOTOR DOES NOT CLOSE THIS VEHICLE
+>
+> Every number below the next section was produced with a **placeholder** motor:
+> 230 N peak, 1.75 s burn, 287 N·s, and a 0.10–0.30 s igniter. The static fire
+> measured **120.41 N peak, 2.73 s, 222 N·s, and a 1.25–1.80 s igniter**. The
+> vehicle cannot fly the 20–55 m/s @ 85 m envelope with that motor — not
+> marginally, not at any entry altitude tested. Best cell is ~50 % at 20 m/s;
+> everything above 35 m/s is 0 %.
+>
+> **[Read "What the static fire changed" first.](#what-the-static-fire-changed)**
+> The controller results further down are still valid *as controller
+> comparisons* — they were all flown against the same plant — but the absolute
+> landing rates describe a vehicle that does not exist.
+
+
 2880 scenarios per configuration (6 × 8 entry states × 60 runs), **common random numbers** —
 every configuration flies the identical scenario list, so differences are real rather than
 sampling noise. Reproduce with `python3 lander_v2.py --runs 60` and
 `python3 tools/make_figures.py`.
+
+---
+
+## What the static fire changed
+
+The landing motor was measured on a stand. The curve it produced is not the one
+the envelope was sized against.
+
+| | placeholder | **measured** | |
+|---|---|---|---|
+| peak thrust | 230 N | **120.41 N** | −48 % |
+| total impulse | 286.8 N·s | **222.2 N·s** | −23 % |
+| burn duration | 1.75 s | **2.73 s** | +56 % |
+| igniter delay | 0.10–0.30 s | **1.25–1.80 s** | ×7 |
+| thrust/weight at peak | 7.3 | **3.8** | |
+| peak net deceleration | 62 m/s² | **27.8 m/s²** | |
+
+Plus a new one the stand reported directly: the delivered thrust wanders up to
+**±25 %** of the nominal curve at any moment. That is modelled as a bounded
+Ornstein–Uhlenbeck deviation (σ = 12.5 %, τ = 0.10 s), not white noise — white
+noise at the 2 kHz plant rate would average away inside one control tick and
+prove nothing.
+
+### The vehicle no longer closes
+
+Shipped configuration, 1200 flights per cell, both dispersion profiles:
+
+| entry altitude | overall | 20 | 25 | 30 | 35 | 40 | 45 | 50 | 55 m/s |
+|---|---|---|---|---|---|---|---|---|---|
+| 85 m (spec) | 12.9 % | **50.7** | 45.3 | 7.3 | 0 | 0 | 0 | 0 | 0 |
+| 100 m | 15.1 % | 36.7 | 38.0 | 32.7 | 13.3 | 0 | 0 | 0 | 0 |
+| 110 m | 15.4 % | 34.0 | 31.3 | 25.3 | 26.7 | 6.0 | 0 | 0 | 0 |
+| 120 m | 13.2 % | 31.3 | 27.3 | 22.7 | 11.3 | 10.0 | 2.7 | 0 | 0 |
+| 130 m | 11.9 % | 30.0 | 24.7 | 21.3 | 3.3 | 9.3 | 4.7 | 2.0 | 0 |
+
+Raising the entry altitude does not rescue it — it trades the bottom of the
+envelope for the middle and drives the burn-out-at-altitude rate from 3 % to
+41 %.
+
+### Why, in one calculation that does not involve the guidance
+
+Integrating the measured curve at full throttle from ignition, with no clamp
+waste and no drag:
+
+```
+ideal ΔV = I / m_avg − g·t_burn = 222.2/3.04 − 9.81×2.73 = 46.4 m/s
+```
+
+So **the motor can arrest at most ~48 m/s**, and only if touchdown coincides
+exactly with burnout. Arresting 46 m/s takes 53 m of altitude. To be at 53 m
+doing 46 m/s, the igniter must be commanded 1.525 s earlier — at **112 m, doing
+31 m/s**.
+
+That is the entry state this motor wants, with *zero* margin. The specification
+is 85 m at 20–55 m/s.
+
+### Two separate limits, and only one of them is the motor
+
+Isolating the igniter delay spread by collapsing it while holding the mean:
+
+| igniter spread | overall (100 m) | at 20 m/s | at 25 | at 30 |
+|---|---|---|---|---|
+| measured, 0.55 s | 15.2 % | 38.3 % | 38.3 % | 28.3 % |
+| halved, 0.275 s | 20.8 % | 68.3 % | 50.0 % | 46.7 % |
+| removed, 0 s | 27.1 % | **83.3 %** | **73.3 %** | **60.0 %** |
+
+- **The low end (20–30 m/s) is limited by the igniter SPREAD, not the motor.**
+  ±0.275 s is ±13 m of ignition altitude on a ~50 m stopping budget — ±24 %.
+  Halving it takes 20 m/s from 38 % to 68 %; removing it, to 83 %.
+- **The top end (35 m/s and above) is limited by impulse and nothing else.** It
+  is 0 % even with a perfect igniter. No guidance change reaches it.
+
+### What would fix it, in order of leverage
+
+1. **Tighten the igniter spread.** The *mean* delay is compensable — the guidance
+   simply leads by it. The *spread* is not, and it is what turns "should work at
+   20–30 m/s" into "works half the time". This is the cheapest fix by a wide
+   margin.
+2. **More impulse.** To reach 45 m/s entry the motor needs roughly 1.5× the
+   impulse it has, or the same impulse in a shorter, taller curve.
+3. **Enter higher and slower.** The delay forces a *high* entry (≥ ~110 m) while
+   the impulse forces a *slow* one (≤ ~30 m/s). Both at once means more drag on
+   the way down — a drogue, or more fin area.
+
+### One change the measurement forced in the guidance
+
+**The ignition pad is now centred, not biased high.** The old pad deliberately
+erred high, because a hoverslam used to be asymmetric: igniting too high was
+recoverable by clamping down, igniting too low was not. That held at a
+thrust/weight of 7.3 with a 1.75 s burn.
+
+It no longer holds. The measured burn is 2.73 s, cannot be shortened, and its
+tail falls below vehicle weight for the last ~13 % of the curve; at a
+thrust/weight of 3.8 the clamp cannot stretch the schedule far. Light high and
+the vehicle arrests *at altitude* with no motor left, then falls the rest of the
+way — which is exactly what the telemetry shows: a clean arrest to −0.8 m/s at
+**22 m**, then burnout and a 22 m drop onto the pad at −18 m/s.
+
+Measured over 480 flights from 120 m: **6.5 % biased high, 14.2 % centred.**
+`OPT_IGNPAD_HIGH` restores the old behaviour so the comparison stays
+reproducible.
+
+### Assumptions to confirm
+
+- **Propellant mass is still assumed to be 0.330 kg.** The stand measured thrust,
+  not grain mass. With 222 N·s that implies an Isp of 68.6 s, which is low; if the
+  real grain is lighter the vehicle gets lighter faster and does slightly better.
+  It sets the 10 % mass drop over the burn, so it is a second-order effect — but
+  it is an assumption, not a measurement.
+- The sub-5 % ends of the curve are a **linear extrapolation** of the measured
+  5–10 % segments; the stand did not resolve below 5 %. They carry 0.35 N·s
+  between them, 0.16 % of the total.
+
+Reproduce all of this with `python3 tools/entry_envelope.py`.
+
+---
+
+## Controller results (placeholder-motor plant)
 
 The simulation is **three-dimensional and the airframe rolls**: two TVC axes, position and
 velocity in x, y and z, attitude carried as two body-fixed unit vectors — the thrust axis and

@@ -27,8 +27,12 @@ print("=" * 72)
 check("thrust is zero before ignition transient completes", L.thrust_ref(0.0) == 0.0)
 check("thrust at tau=1 is zero (burnout)", L.thrust_ref(1.0) == 0.0)
 check("tau table is strictly increasing", bool(np.all(np.diff(L.XI_TAB) > 0)))
-check("peak thrust preserved from the curve",
-      abs(L.F_TAB.max() - 230.0) < 1e-9, f"{L.F_TAB.max():.1f} N")
+check("peak thrust matches the static fire",
+      abs(L.F_TAB.max() - 120.41) < 1e-9, f"{L.F_TAB.max():.2f} N")
+check("burn duration matches the static fire",
+      abs(L.NOMINAL_BURN_T - 2.7302) < 1e-9, f"{L.NOMINAL_BURN_T:.4f} s")
+check("total impulse is the integral of the measured curve",
+      abs(L.I_TOTAL - 222.17) < 0.05, f"{L.I_TOTAL:.2f} N.s")
 print(f"  I_TOTAL = {L.I_TOTAL:.2f} N.s, burn duration = {L.NOMINAL_BURN_T:.2f} s, "
       f"{L.MASS_PER_IMPULSE*1e3:.4f} g propellant per N.s")
 
@@ -129,7 +133,11 @@ tel = np.zeros((5000, L.N_TELEM))
 print(f"  {'stage':>5} {'h_ign':>7} {'h_fin':>7} {'vz':>7} {'|v_h|':>7} {'tilt':>7} "
       f"{'|om_t|':>8} {'roll':>7} {'xi':>6} {'thr_max':>8}")
 for st in range(L.N_STAGES):
-    r = L.fly(st, 424242, 9.0, -47.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, True, tel)
+    # 20 m/s, not 47. The measured motor cannot attempt a 47 m/s entry from 85 m --
+    # the 1.4 s igniter delay puts light-up below ground level -- so that scenario
+    # tests nothing about the controller. The vehicle limit itself is asserted
+    # separately below, so dropping it here does not hide it.
+    r = L.fly(st, 424242, 6.0, -20.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, True, tel)
     (h, vx, vy, vz, th, om, px, py, h_ign, h_cmd, xi, pout, landed, n) = r[:14]
     roll = r[21]
     vh = math.hypot(vx, vy)
@@ -145,22 +153,42 @@ for st in range(L.N_STAGES):
 
 print()
 print("=" * 72)
+print("THE MEASURED MOTOR CANNOT REACH THE OLD ENVELOPE (asserted, not assumed)")
+print("=" * 72)
+# The static fire replaced a 230 N / 1.75 s / 0.2 s-delay placeholder with a
+# 120 N / 2.73 s / 1.4 s-delay measurement. At 47 m/s from 85 m the igniter is still
+# burning when the vehicle reaches the pad. That is a VEHICLE limit, and it is
+# asserted here so that a future motor change has to come past this line.
+r_hi = L.fly(3, 424242, 6.0, -47.0, 2.10, 0.45, 1.05, 9.0, 1.0, 0.0,
+             L.OPT_ALTIGN, 1.0, False, 1, True, tel)
+print(f"  47 m/s entry from {L.H_START:.0f} m: lit at {r_hi[8]:.2f} m, "
+      f"touchdown at {r_hi[3]:.1f} m/s, burn fraction used {r_hi[10]:.3f}")
+check("a 47 m/s entry from 85 m is NOT survivable with this motor",
+      abs(r_hi[3]) > L.GATE_VZ,
+      "if this ever passes, the motor changed -- re-derive the envelope")
+v_max_arrest = L.I_TOTAL / (L.M_INITIAL - 0.5 * L.M_PROP) - L.G * L.NOMINAL_BURN_T
+print(f"  ideal dV available: I/m_avg - g*t_burn = {v_max_arrest:.1f} m/s")
+check("the motor cannot arrest more than ~50 m/s even ideally", v_max_arrest < 50.0,
+      f"{v_max_arrest:.1f} m/s")
+
+print()
+print("=" * 72)
 print("COMMON RANDOM NUMBERS: identical seed => identical dispersions")
 print("=" * 72)
-a = L.fly(0, 999, 6.0, -41.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
+a = L.fly(0, 999, 6.0, -22.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
           np.zeros((1, L.N_TELEM)))
-b = L.fly(0, 999, 6.0, -41.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
+b = L.fly(0, 999, 6.0, -22.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
           np.zeros((1, L.N_TELEM)))
 check("same seed reproduces the flight exactly", a[:8] == b[:8])
 check("roll rate stays inside the stated envelope", abs(a[21]) <= L.ROLL_RATE_MAX + 1e-9,
       f"roll = {a[21]:.1f} deg/s")
-c = L.fly(0, 1000, 6.0, -41.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
+c = L.fly(0, 1000, 6.0, -22.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
           np.zeros((1, L.N_TELEM)))
 check("different seed gives a different flight", a[:8] != c[:8])
 # the ignition solve must not depend on the controller stage (same plan, same scenario)
 # stages 0-3 differ only in the attitude controller, so the ignition solve must match;
 # stage 4 credits drag in the tilt law and stage 5 changes the margin, so both may differ
-ign = [L.fly(st, 555, 6.0, -41.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
+ign = [L.fly(st, 555, 6.0, -22.0, 2.10, 0.45, 1.05, 9.0, 1.0, 1.5, 0, 1.0, False, 1, False,
              np.zeros((1, L.N_TELEM)))[9] for st in range(3)]
 check("stages 0-2 share the same commanded ignition altitude",
       max(ign) - min(ign) < 1e-9, f"h_cmd = {ign[0]:.3f} m")

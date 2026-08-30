@@ -14,6 +14,7 @@
 
 import argparse
 import math
+import os
 import time
 
 import numpy as np
@@ -61,7 +62,10 @@ M_PROP = 0.330
 M_INITIAL = 3.2
 M_DRY = M_INITIAL - M_PROP
 
-H_START = 85.0
+# Guidance entry altitude. Overridable from the environment because the measured
+# igniter delay made "what entry altitude does this motor need?" a question the
+# model has to answer rather than assume -- see tools/entry_envelope.py.
+H_START = float(os.environ.get('LANDER_H_START', '85.0'))
 
 # Actuator
 TVC_SERVO_MAX = 10.0     # servo command limit [deg]
@@ -81,8 +85,10 @@ DT_PHYS = 0.0005         # plant integration step [s]
 CTRL_DIV = 10            # controller runs every CTRL_DIV plant steps -> 200 Hz
 PLAN_DIV = 200           # planner runs every PLAN_DIV plant steps   -> 10 Hz
 
-# Reference thrust used to normalise the stage-1 command rescale
-T_REF = 200.0
+# Reference thrust used to normalise the stage-1 command rescale. Roughly the
+# measured plateau, so the stage-1 rescale is order unity through the useful part
+# of the burn. Only stages 0-1 read it.
+T_REF = 100.0
 
 # The original declared L_CG_CP = 0.35 in its feedforward but hard-coded an 0.60 m arm in
 # the plant's torque line, so the two disagreed by 1.71x. Taking 0.35 as the real geometry
@@ -128,8 +134,32 @@ SIG_H_BIAS = 0.20        # altimeter bias [m]
 SIG_H_NOISE = 0.10       # altimeter noise [m]
 SIG_V_NOISE = 0.10       # velocity estimate noise [m/s]
 SIG_ACC_NOISE = 0.10     # accelerometer noise [m/s^2]
-IGN_DELAY_LO = 0.10
-IGN_DELAY_HI = 0.30
+# IGNITER DELAY, MEASURED. Command to thrust ONSET. The static fire timed 1.450 s
+# from command to the 5 % crossing and the operator reports 1.300-1.850 s across
+# firings; the curve above puts onset 50 ms before the 5 % crossing, so onset is
+# 1.250-1.800 s.
+#
+# This is the single most consequential number the static fire produced. At 40 m/s
+# the vehicle falls 66 m during the nominal delay and arrives 14 m/s faster, and
+# the 0.55 s SPREAD alone is 30 m of altitude uncertainty at light-up. The
+# placeholder value was 0.10-0.30 s, and essentially every altitude margin in this
+# model was sized against that.
+# Overridable from the environment for the sensitivity study in
+# tools/entry_envelope.py --study: "how much of the failure is the delay SPREAD,
+# and how much is the motor?" is the first question the static fire raises, and it
+# is answered by collapsing the spread rather than by argument.
+IGN_DELAY_LO = float(os.environ.get('LANDER_IGN_LO', '1.25'))
+IGN_DELAY_HI = float(os.environ.get('LANDER_IGN_HI', '1.80'))
+
+# INSTANTANEOUS THRUST VARIATION, also from the stand: the delivered thrust can sit
+# up to 25 % off the nominal curve at any moment. Modelled as a bounded
+# Ornstein-Uhlenbeck deviation rather than white noise -- white noise at the 2 kHz
+# plant rate would average away inside a single control tick and prove nothing,
+# whereas a correlated wander of this size is what the planner actually has to
+# re-solve against. sigma is half the bound, so the clamp bites occasionally.
+SIG_THRUST_INST = 0.125   # 1 sigma of the multiplicative deviation
+MAX_THRUST_INST = 0.25    # hard bound, as reported
+TAU_THRUST_INST = 0.10    # correlation time [s]
 
 # ======================================================================
 # --- DISPERSION PROFILES ----------------------------------------------
@@ -152,17 +182,20 @@ IGN_DELAY_HI = 0.30
 #
 # Columns: isp, thrust level, dry mass, Cd, nozzle bias, wind, gust, gyro bias,
 #          gyro noise, alignment, alt bias, alt noise, vel noise, accel noise,
-#          attitude error, attitude noise, ROLL RATE (deg/s, peak not sigma)
+#          attitude error, attitude noise, ROLL RATE (deg/s, peak not sigma),
+#          INSTANTANEOUS THRUST DEVIATION (1 sigma, bounded at MAX_THRUST_INST)
 # ======================================================================
 DISP = np.array([
     [0.010, 0.020, 0.000, 0.000, 0.00, 0.0, 0.0, 0.00, 0.00, 0.0, 0.0, 0.0, 0.0, 0.0,
-     0.0, 0.0, ROLL_RATE_MAX],
+     0.0, 0.0, ROLL_RATE_MAX, SIG_THRUST_INST],
     [SIG_ISP, SIG_FLEVEL, SIG_MDRY, SIG_CD, SIG_NOZ_BIAS, SIG_WIND, SIG_GUST,
      SIG_GYRO_BIAS, SIG_GYRO_NOISE, SIG_ALIGN, SIG_H_BIAS, SIG_H_NOISE,
-     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE, ROLL_RATE_MAX],
+     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE, ROLL_RATE_MAX,
+     SIG_THRUST_INST],
     [SIG_ISP, SIG_FLEVEL, SIG_MDRY, SIG_CD, SIG_NOZ_BIAS, SIG_WIND, SIG_GUST,
      SIG_GYRO_BIAS, SIG_GYRO_NOISE, SIG_ALIGN, SIG_H_BIAS, SIG_H_NOISE,
-     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE, 0.0],
+     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE, 0.0,
+     SIG_THRUST_INST],
     # Profiles 3 and 4 are an ABLATION PAIR, not flight cases. They are profile 1 with
     # the nozzle misalignment removed, with and without roll, and they exist to test one
     # specific claim: that a rolling airframe lands slightly BETTER because the roll
@@ -170,10 +203,12 @@ DISP = np.array([
     # must vanish when the bias does.
     [SIG_ISP, SIG_FLEVEL, SIG_MDRY, SIG_CD, 0.0, SIG_WIND, SIG_GUST,
      SIG_GYRO_BIAS, SIG_GYRO_NOISE, SIG_ALIGN, SIG_H_BIAS, SIG_H_NOISE,
-     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE, ROLL_RATE_MAX],
+     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE, ROLL_RATE_MAX,
+     SIG_THRUST_INST],
     [SIG_ISP, SIG_FLEVEL, SIG_MDRY, SIG_CD, 0.0, SIG_WIND, SIG_GUST,
      SIG_GYRO_BIAS, SIG_GYRO_NOISE, SIG_ALIGN, SIG_H_BIAS, SIG_H_NOISE,
-     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE, 0.0],
+     SIG_V_NOISE, SIG_ACC_NOISE, SIG_ATT_ERR, SIG_ATT_NOISE, 0.0,
+     SIG_THRUST_INST],
 ], dtype=np.float64)
 PROFILE_NAMES = ["motor-only (ignition delay + slight thrust variation + roll)",
                  "full (adds wind, gusts, mass/Cd, nozzle bias, sensor errors)",
@@ -227,11 +262,59 @@ GATE_H = 0.25            # added: it must actually be ON THE GROUND
 # `tau` below is normalised burn progress in [0, 1] -- wall-clock burn time divided by the
 # dispersed burn duration. It advances at a rate set only by the grain, never by the clamp.
 # ======================================================================
+# ======================================================================
+# MEASURED STATIC FIRE.  Not a design curve -- this is the vehicle's own landing
+# motor on the test stand, and it replaces the placeholder that preceded it.
+#
+# The stand reported, for each fraction of peak thrust, the instants the thrust
+# crossed that level going up and coming back down, timed from the IGNITION
+# COMMAND:
+#
+#      % of peak     N      rise [s]   decay [s]
+#          5        6.02     1.4500     4.0633
+#         10       12.04     1.5000     3.9964
+#         25       30.10     1.5643     3.7841
+#         50       60.20     1.5914     3.5436
+#         75       90.31     1.7555     3.2416
+#         90      108.37     1.8732     3.0369
+#         95      114.39     1.9048     2.9239
+#        100      120.41     2.7047     2.7047
+#
+# Two things in that table are load-bearing and neither was in the old model.
+#
+# FIRST, THE 1.45 s. That is not burn time, it is the igniter: 1.45 s passes
+# between the command and 5 % of thrust, and it varies from 1.30 to 1.85 s. The
+# placeholder assumed 0.10-0.30 s. At 40 m/s a 1.4 s lead is 66 m of altitude,
+# which is most of the guidance envelope -- see IGN_DELAY_LO/HI and RESULTS.md.
+#
+# SECOND, THE PEAK IS HALF what was assumed: 120.41 N against 230 N, so the
+# thrust-to-weight falls from 7.3 to 3.8 and the peak net deceleration from 62 to
+# 28 m/s^2. The burn is 56 % longer, and the total impulse 222 N.s rather than 287.
+#
+# Below, the curve is re-referenced to THRUST ONSET rather than to the command,
+# so tau = 0 is when thrust starts and the 1.40 s of nothing before it lives in
+# IGN_DELAY. The two end points at zero are a linear extrapolation of the
+# measured 5-10 % segments -- the stand did not resolve below 5 % -- and they
+# carry 0.35 N.s between them, 0.16 % of the total.
+# ======================================================================
 _CURVE = np.array([
-    [0.00, 0.0], [0.02, 215.0], [0.25, 222.0], [0.50, 228.0],
-    [0.75, 230.0], [0.81, 228.0], [0.90, 190.0], [1.00, 165.0],
-    [1.25, 125.0], [1.50, 80.0], [1.60, 40.0], [1.70, 10.0],
-    [1.75, 0.0]
+    [0.0000,   0.00],      # extrapolated onset (measured 5 % is 50 ms later)
+    [0.0500,   6.02],      #   5 %
+    [0.1000,  12.04],      #  10 %
+    [0.1643,  30.10],      #  25 %
+    [0.1914,  60.20],      #  50 %
+    [0.3555,  90.31],      #  75 %
+    [0.4732, 108.37],      #  90 %
+    [0.5048, 114.39],      #  95 %
+    [1.3047, 120.41],      # 100 %, a broad flat maximum
+    [1.5239, 114.39],      #  95 %
+    [1.6369, 108.37],      #  90 %
+    [1.8416,  90.31],      #  75 %
+    [2.1436,  60.20],      #  50 %
+    [2.3841,  30.10],      #  25 %
+    [2.5964,  12.04],      #  10 %
+    [2.6633,   6.02],      #   5 %
+    [2.7302,   0.00],      # extrapolated tail-off
 ], dtype=np.float64)
 
 
@@ -725,8 +808,17 @@ def find_ignition(vx0, vz0, cd, delay_est, robust, dragcomp, terminal):
         pad = abs(vz_at) * delay_est + 0.5 * G * delay_est * delay_est
         h_cmd = best + pad
     else:
-        v_avg = vz0 - G * 0.15
-        h_cmd = best + abs(v_avg * 0.30)
+        # The non-robust margin: worst-case delay times the velocity AT H_START.
+        # The defect it models is evaluating the fall at the entry velocity rather
+        # than at the (higher) velocity reached at the burn altitude, and that defect
+        # is the point -- it is what separates stages 0-2 from stage 3.
+        #
+        # The delay itself must be the real one. It was written as a literal 0.30 s,
+        # which was the igniter of the day; against the measured 1.25-1.80 s igniter
+        # that formula puts light-up below ground level and stages 0-2 never fire at
+        # all, which turns the whole ladder into a comparison of nothing.
+        v_avg = vz0 - G * (0.5 * IGN_DELAY_HI)
+        h_cmd = best + abs(v_avg) * IGN_DELAY_HI
     if h_cmd > H_START - 1.0:
         h_cmd = H_START - 1.0
     _, _, t_cmd = freefall_to(h_cmd, vx0, vz0, cd, 0.002)
@@ -790,6 +882,7 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     d_att = DISP[profile, 14]
     d_attn = DISP[profile, 15]
     d_roll = DISP[profile, 16]
+    d_thr_i = DISP[profile, 17]
 
     isp_s = 1.0 + d_isp * np.random.normal()       # total-impulse scale (grain energy)
     flev_s = 1.0 + d_flev * np.random.normal()      # burn-RATE scale (grain temperature)
@@ -832,6 +925,7 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     delay_half = 0.5 * (IGN_DELAY_HI - IGN_DELAY_LO)
     ign_cmd_t = -1.0
     gust_x, gust_y = 0.0, 0.0
+    thr_dev = 0.0            # instantaneous thrust deviation, OU, bounded
 
     robust_plan = stage >= 3
     use_dragcomp = stage >= 3
@@ -864,6 +958,20 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
     # to cover the delay SPREAD (+/-0.1 s) rather than the worst case (0.3 s), which is
     # what forces the early clamping that wastes 20-35 m/s of grain impulse.
     use_altign = (opts & 64) != 0
+    # OPT_IGNPAD_HIGH: restore the OLD ignition pad, biased high by half the delay
+    # spread. It is an option now rather than the default because the measured motor
+    # inverted the asymmetry it was built on.
+    #
+    # The high pad existed because a hoverslam used to be asymmetric: igniting too
+    # high was recoverable by clamping down, igniting too low was not. That held at a
+    # thrust/weight of 7.3 with a 1.75 s burn. The measured motor has a 2.73 s burn
+    # that cannot be shortened, a tail that falls below vehicle weight for the last
+    # ~13 % of the curve, and a thrust/weight of 3.8 -- so the clamp can no longer
+    # stretch the schedule far. Light high and the vehicle arrests at altitude with no
+    # motor left, then falls the rest of the way. Both directions now hurt, so the
+    # trigger is CENTRED by default. Measured at 120 m entry: 6.5 % biased high,
+    # 14.2 % centred.
+    use_ignpad_high = (opts & 256) != 0
     # OPT_NOGYRO: switch OFF the gyroscopic decoupling feedforward, so the cost of the
     # spin can be measured against the cost of not compensating for it. The term is on
     # by default; this exists to price it rather than to assume it.
@@ -967,13 +1075,23 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         wind_x = wind_mx + gust_x
         wind_y = wind_my + gust_y
 
+        # ---------------- instantaneous thrust deviation (OU, bounded) ----------
+        thr_dev += (-thr_dev / TAU_THRUST_INST) * DT_PHYS + d_thr_i * math.sqrt(
+            2.0 * DT_PHYS / TAU_THRUST_INST) * np.random.normal()
+        thr_dev = clampf(thr_dev, -MAX_THRUST_INST, MAX_THRUST_INST)
+
         # ---------------- ignition ----------------
         if use_altign and (not engine_on) and ign_cmd_t < 0.0 and step % CTRL_DIV == 0:
             hq = (h + h_bias) if use_imu_thrust else h
             vq = vz
-            # target altitude at the instant the motor actually lights
-            h_trig = h_min + abs(vq) * delay_half + 0.5 * G * delay_half * delay_half
-            if hq + vq * delay_mean <= h_trig:
+            # Target altitude at the instant the motor actually lights, and the
+            # predicted altitude one mean delay ahead. Both now carry the 0.5*g*t^2
+            # term: at the old 0.2 s delay it was 0.2 m and could be waved away, at
+            # the measured 1.5 s it is 11 m -- a third of a typical ignition height.
+            pad_d = delay_half if use_ignpad_high else 0.0
+            h_trig = h_min + abs(vq) * pad_d + 0.5 * G * pad_d * pad_d
+            h_pred = hq + vq * delay_mean - 0.5 * G * delay_mean * delay_mean
+            if h_pred <= h_trig:
                 ign_cmd_t = t_total
         fire_t = (ign_cmd_t + ign_delay) if use_altign else t_ign
         if use_altign and ign_cmd_t < 0.0:
@@ -1411,7 +1529,11 @@ def fly(stage, seed, vh0, vz0, kp, ki, kd, omega_n, zeta, ki_att, opts,
         raw_thrust = 0.0
         thrust = 0.0
         if engine_on and xi < 1.0:
-            raw_thrust = f_scale * thrust_ref(xi)
+            # f_scale is the per-flight grain scatter, (1 + thr_dev) the moment-to-
+            # moment wander the stand measured. Neither is known to the planner.
+            raw_thrust = f_scale * (1.0 + thr_dev) * thrust_ref(xi)
+            if raw_thrust < 0.0:
+                raw_thrust = 0.0
             thrust = act_k * raw_thrust
         elif engine_on and xi >= 1.0:
             prop_out = True
@@ -1762,6 +1884,7 @@ OPT_CMDFF, OPT_TERMINAL, OPT_MARGIN, OPT_POSCTL, OPT_WINDTRIM = 1, 2, 4, 8, 16
 OPT_GYROD = 32
 OPT_ALTIGN = 64
 OPT_NOGYRO = 128
+OPT_IGNPAD_HIGH = 256
 
 
 def tune_cascade(vx_a, vz_a, seeds, kp, ki, kd, profile):

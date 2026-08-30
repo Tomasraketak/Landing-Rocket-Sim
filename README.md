@@ -9,6 +9,26 @@ actuator to stop it.
 
 Author: Tomas Michal · Project: Space Carrots RL Lander Physics Suite
 
+> ### ⚠️ Static-fire update: the measured motor does not close this vehicle
+>
+> The landing motor was measured on a stand. It delivers **120.41 N peak
+> (not 230), 222 N·s (not 287), over 2.73 s (not 1.75), after a 1.25–1.80 s
+> igniter delay (not 0.10–0.30 s)**.
+>
+> With that motor the vehicle **cannot fly the 20–55 m/s @ 85 m envelope** —
+> best cell is ~50 % at 20 m/s, and everything above 35 m/s is 0 % at every
+> entry altitude tested. The motor can arrest at most ~48 m/s ideally, and the
+> ±0.275 s igniter spread is ±13 m of ignition altitude on a ~50 m budget.
+>
+> The two limits are separable and only one is the motor: the **low end is
+> capped by the igniter spread** (removing it takes 20 m/s from 38 % to 83 %),
+> the **top end by impulse** (0 % even with a perfect igniter). Full analysis
+> and what would fix it: **[RESULTS.md](RESULTS.md#what-the-static-fire-changed)**.
+>
+> The controller results below remain valid as controller *comparisons* — every
+> configuration flew the same plant — but the absolute landing rates in them
+> were produced against the placeholder motor.
+
 ![Landing success across the entry envelope](figures/fig1_success_envelope.png)
 
 ---
@@ -34,7 +54,9 @@ Three consequences drive the whole design:
 |---|---|
 | airframe | 1.40 m long, 105 mm diameter, CG near mid-body |
 | mass | 3.20 kg wet, 2.87 kg dry (0.330 kg grain) |
-| landing motor | ~287 N·s, 230 N peak, 1.70 s burn |
+| landing motor (**measured**) | 222 N·s, 120.41 N peak, 2.73 s burn |
+| igniter delay (**measured**) | 1.25–1.80 s, command to thrust onset |
+| instantaneous thrust scatter (**measured**) | up to ±25 % |
 | gimbal arm (CG → nose nozzle) | 0.70 m |
 | CP arm (CG → centre of pressure, aft) | 0.35 m |
 | TVC | two axes, ±5° nozzle via ±10° servo, 2:1 linkage |
@@ -366,6 +388,7 @@ recoverable at all.
 | `tools/precalibrate.py` | Fits the TVC gains and writes `tvc_gains.json` |
 | `tools/verify_physics.py` | Reproduces every number in the physics review |
 | `tools/verify_3d.py` | Pins the 3-D vector plant to the planar model it generalises |
+| `tools/entry_envelope.py` | Sweeps entry altitude — what the measured motor actually needs |
 | `tools/embedded_cost.py` | RP2350 cost model with measured solver iteration counts |
 | `tools/make_figures.py` | Regenerates `figures/` from live runs |
 | `LandingRocketPIDoptim_MonteCarlo.py` | Standalone coarse-to-fine PID grid-search study |
@@ -377,6 +400,7 @@ pip install -r requirements.txt
 
 python3 tools/smoke_test.py        # ~40 s  · model invariants must all pass
 python3 tools/verify_3d.py         # ~40 s  · 3-D physics vs the planar model
+python3 tools/entry_envelope.py    # ~5 min · what entry altitude the motor needs
 python3 lander_v2.py --quick       # ~1 min · staged comparison, small sample
 python3 lander_v2.py --runs 60     # ~3 min · full 2880-scenario comparison
 python3 tools/precalibrate.py      # ~2 min · fit the gains, write tvc_gains.json
